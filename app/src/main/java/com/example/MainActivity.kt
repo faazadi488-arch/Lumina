@@ -9,6 +9,8 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.view.KeyEvent
+import android.view.WindowManager
+import com.example.engine.AppErrorDiagnostics
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -29,10 +31,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -81,6 +85,7 @@ import com.example.ui.browser.BrowserScreen
 import com.example.ui.guide.AppGuideDialog
 import com.example.ui.library.LibraryScreen
 import com.example.ui.reader.ReaderScreen
+import com.example.ui.search.SearchScreen
 import com.example.ui.studio.StudioScreen
 import com.example.ui.theme.AppAppearance
 import com.example.ui.theme.LuminaTheme
@@ -95,26 +100,43 @@ private data class TopDestination(
 
 private val topDestinations = listOf(
     TopDestination("library", "Library", Icons.Rounded.AutoStories, Icons.Outlined.AutoStories),
+    TopDestination("search", "Search", Icons.Rounded.Search, Icons.Outlined.Search),
     TopDestination("browser", "Browser", Icons.Rounded.Language, Icons.Outlined.Language),
     TopDestination("studio", "Studio", Icons.Rounded.Tune, Icons.Outlined.Tune),
 )
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        const val EXTRA_SHORTCUT_ACTION = "lumina_shortcut_action"
+        const val SHORTCUT_CONTINUE = "continue"
+        const val SHORTCUT_SEARCH = "search"
+        const val SHORTCUT_STUDIO = "studio"
+    }
+
     private val viewModel: LuminaViewModel by viewModels()
     private val volumeEvents = MutableSharedFlow<Int>(extraBufferCapacity = 8)
+    private val pendingShortcutRoute = MutableSharedFlow<String>(extraBufferCapacity = 4)
     @Volatile
     private var isInReader = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        handleIncomingEpubIntent(intent)
+        handleIncomingIntent(intent)
 
         setContent {
             val settings by viewModel.settings.collectAsStateWithLifecycle()
             var isUnlocked by remember { mutableStateOf(false) }
             var hadLockEnabled by remember { mutableStateOf<Boolean?>(null) }
             val lifecycleOwner = LocalLifecycleOwner.current
+
+            LaunchedEffect(settings.flagSecureEnabled) {
+                if (settings.flagSecureEnabled) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
 
             LaunchedEffect(settings.appLockEnabled) {
                 if (hadLockEnabled == false && settings.appLockEnabled) {
@@ -147,6 +169,7 @@ class MainActivity : ComponentActivity() {
                     LuminaApp(
                         viewModel = viewModel,
                         volumeEvents = volumeEvents,
+                        shortcutEvents = pendingShortcutRoute,
                         onReaderVisibilityChanged = { isInReader = it }
                     )
                 }
@@ -156,19 +179,40 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleIncomingEpubIntent(intent)
+        handleIncomingIntent(intent)
     }
 
-    private fun handleIncomingEpubIntent(intent: Intent?) {
-        val uri = intent?.data ?: return
-        if (intent.action == Intent.ACTION_VIEW) {
-            val name = runCatching {
-                contentResolver.query(uri, null, null, null, null)?.use { c ->
-                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        val shortcut = intent.getStringExtra(EXTRA_SHORTCUT_ACTION)
+        if (!shortcut.isNullOrBlank()) {
+            pendingShortcutRoute.tryEmit(shortcut)
+            return
+        }
+        when (intent.action) {
+            Intent.ACTION_VIEW -> {
+                val uri = intent.data ?: return
+                val name = runCatching {
+                    contentResolver.query(uri, null, null, null, null)?.use { c ->
+                        val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
+                    }
+                }.getOrNull() ?: "opened_book.epub"
+                viewModel.importFiles(listOf(uri), getFileName = { name })
+            }
+            Intent.ACTION_SEND -> {
+                val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+                if (sharedText.isNotBlank()) {
+                    val urlMatch = Regex("""https?://\S+""").find(sharedText)?.value
+                    if (urlMatch != null) {
+                        viewModel.queueUrlForScraper(urlMatch)
+                        pendingShortcutRoute.tryEmit(SHORTCUT_STUDIO)
+                        viewModel.showToast("Sent link to Lumina Web Scraper")
+                    } else {
+                        viewModel.showToast("Received text (${sharedText.take(40)}…)")
+                    }
                 }
-            }.getOrNull() ?: "opened_book.epub"
-            viewModel.importFiles(listOf(uri), getFileName = { name })
+            }
         }
     }
 
@@ -193,6 +237,7 @@ class MainActivity : ComponentActivity() {
 private fun LuminaApp(
     viewModel: LuminaViewModel,
     volumeEvents: MutableSharedFlow<Int>,
+    shortcutEvents: MutableSharedFlow<String>,
     onReaderVisibilityChanged: (Boolean) -> Unit,
 ) {
     val navController = rememberNavController()
@@ -205,6 +250,21 @@ private fun LuminaApp(
     }
 
     val books by viewModel.books.collectAsStateWithLifecycle()
+
+    LaunchedEffect(shortcutEvents, books.size) {
+        shortcutEvents.collect { action ->
+            when (action) {
+                MainActivity.SHORTCUT_SEARCH -> navController.navigate("search") { launchSingleTop = true }
+                MainActivity.SHORTCUT_STUDIO -> navController.navigate("studio") { launchSingleTop = true }
+                MainActivity.SHORTCUT_CONTINUE -> {
+                    val lastBook = books.maxByOrNull { it.lastReadTimestamp } ?: books.firstOrNull()
+                    if (lastBook != null) {
+                        navController.navigate("reader/${lastBook.id}") { launchSingleTop = true }
+                    }
+                }
+            }
+        }
+    }
     val collections by viewModel.collections.collectAsStateWithLifecycle()
     val stats by viewModel.stats.collectAsStateWithLifecycle()
     val vocab by viewModel.vocab.collectAsStateWithLifecycle()
@@ -287,10 +347,24 @@ private fun LuminaApp(
     }
 
     val snackbarHostState = remember { SnackbarHostState() }
+    val undoDeleteSnapshot by viewModel.undoDeleteSnapshot.collectAsStateWithLifecycle()
     LaunchedEffect(toastMessage) {
         toastMessage?.let { msg ->
             snackbarHostState.showSnackbar(msg)
             viewModel.clearToast()
+        }
+    }
+    LaunchedEffect(undoDeleteSnapshot) {
+        val snap = undoDeleteSnapshot ?: return@LaunchedEffect
+        val res = snackbarHostState.showSnackbar(
+            message = "Removed \"${snap.book.title}\"",
+            actionLabel = "Undo",
+            duration = androidx.compose.material3.SnackbarDuration.Long
+        )
+        if (res == androidx.compose.material3.SnackbarResult.ActionPerformed) {
+            viewModel.undoDeleteBook()
+        } else {
+            viewModel.dismissUndoDelete()
         }
     }
 
@@ -393,7 +467,24 @@ private fun LuminaApp(
                                 onOpenApiKeys = {
                                     viewModel.queueOpenStudioTab(3)
                                     navController.navigate("studio") { launchSingleTop = true }
+                                },
+                                onOpenSearch = {
+                                    navController.navigate("search") {
+                                        popUpTo("library") { saveState = true }
+                                        launchSingleTop = true
+                                        restoreState = true
+                                    }
                                 }
+                            )
+                        }
+                        composable("search") {
+                            SearchScreen(
+                                books = books,
+                                collections = collections,
+                                settings = settings,
+                                unlockedHiddenShelf = unlockedHidden,
+                                viewModel = viewModel,
+                                onOpenBook = { bookId -> navController.navigate("reader/$bookId") }
                             )
                         }
                         composable("browser") {
@@ -566,9 +657,20 @@ private fun LuminaApp(
             dismissButton = {
                 TextButton(onClick = {
                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    val fullText = "${report.title}\nWhy: ${report.reason}\nTry: ${report.suggestion}\n${report.details}"
+                    val logs = AppErrorDiagnostics.formatLogSnapshot()
+                    val fullText = buildString {
+                        appendLine(report.title)
+                        appendLine("Why: ${report.reason}")
+                        appendLine("Try: ${report.suggestion}")
+                        if (report.details.isNotBlank()) appendLine(report.details)
+                        if (logs.isNotBlank()) {
+                            appendLine()
+                            appendLine("--- Diagnostic Log ---")
+                            append(logs)
+                        }
+                    }
                     cm?.setPrimaryClip(ClipData.newPlainText("Lumina Error Details", fullText))
-                    viewModel.showToast("Error details copied")
+                    viewModel.showToast("Error details & log copied")
                 }) { Text("Copy Details") }
             }
         )

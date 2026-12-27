@@ -60,6 +60,18 @@ object AppLockSecurity {
     }
 
     fun hashPassword(password: String, salt: String): String {
+        val spec = javax.crypto.spec.PBEKeySpec(
+            password.toCharArray(),
+            salt.toByteArray(Charsets.UTF_8),
+            12_000,
+            256
+        )
+        val factory = javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+        val bytes = factory.generateSecret(spec).encoded
+        return "pbkdf2:" + bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun legacySha256(password: String, salt: String): String {
         val digest = MessageDigest.getInstance("SHA-256")
         val bytes = digest.digest("$salt:$password".toByteArray(Charsets.UTF_8))
         return bytes.joinToString("") { "%02x".format(it) }
@@ -67,7 +79,15 @@ object AppLockSecurity {
 
     fun verifyPassword(input: String, salt: String, storedHash: String): Boolean {
         if (storedHash.isBlank()) return false
-        return hashPassword(input, salt) == storedHash
+        val candidate = if (storedHash.startsWith("pbkdf2:")) {
+            hashPassword(input, salt)
+        } else {
+            legacySha256(input, salt)
+        }
+        return MessageDigest.isEqual(
+            candidate.toByteArray(Charsets.UTF_8),
+            storedHash.toByteArray(Charsets.UTF_8)
+        )
     }
 
     fun isBiometricAvailable(context: Context): Boolean {

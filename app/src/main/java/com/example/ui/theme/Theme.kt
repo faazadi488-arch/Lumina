@@ -63,13 +63,62 @@ private val LuminaShapes = Shapes(
 
 enum class AppAppearance(val id: String, val label: String) {
     DARK("dark", "Dark"),
+    OLED("oled", "OLED"),
     GREY("grey", "Grey"),
-    LIGHT("light", "Light");
+    LIGHT("light", "Light"),
+    EINK("eink", "E-Ink");
 
     companion object {
         fun fromId(id: String): AppAppearance = entries.firstOrNull { it.id == id } ?: DARK
     }
 }
+
+val LocalIsEInkMode = androidx.compose.runtime.compositionLocalOf { false }
+
+private val LuminaOledColorScheme = darkColorScheme(
+    primary = AmberGlow,
+    onPrimary = Color(0xFF241700),
+    primaryContainer = Color(0xFF2E220D),
+    onPrimaryContainer = Color(0xFFFFDFAA),
+    secondary = SageAccent,
+    onSecondary = Color(0xFF0A261B),
+    secondaryContainer = Color(0xFF132920),
+    onSecondaryContainer = Color(0xFFC5EBD9),
+    tertiary = Color(0xFF83B9E8),
+    background = Color(0xFF000000),
+    onBackground = Color(0xFFEBE4D6),
+    surface = Color(0xFF0A0B0F),
+    onSurface = Color(0xFFEBE4D6),
+    surfaceVariant = Color(0xFF14161D),
+    onSurfaceVariant = Color(0xFF9EA4B3),
+    outline = Color(0xFF2A2E3A),
+    outlineVariant = Color(0xFF1B1E28),
+    error = CoralAlert,
+    onError = Color(0xFF3A0B0B)
+)
+
+// High-contrast monochrome E-Ink mode for crisp daylight reading & low-refresh displays
+private val LuminaEInkColorScheme = lightColorScheme(
+    primary = Color(0xFF111111),
+    onPrimary = Color(0xFFFFFFFF),
+    primaryContainer = Color(0xFFE6E6E6),
+    onPrimaryContainer = Color(0xFF000000),
+    secondary = Color(0xFF333333),
+    onSecondary = Color(0xFFFFFFFF),
+    secondaryContainer = Color(0xFFEEEEEE),
+    onSecondaryContainer = Color(0xFF111111),
+    tertiary = Color(0xFF444444),
+    background = Color(0xFFFFFFFF),
+    onBackground = Color(0xFF000000),
+    surface = Color(0xFFFAFAFA),
+    onSurface = Color(0xFF000000),
+    surfaceVariant = Color(0xFFF0F0F0),
+    onSurfaceVariant = Color(0xFF2E2E2E),
+    outline = Color(0xFF1A1A1A),
+    outlineVariant = Color(0xFFCCCCCC),
+    error = Color(0xFF000000),
+    onError = Color(0xFFFFFFFF)
+)
 
 // Calm matte charcoal-grey mode for zero-glare reading everywhere in the app
 private val LuminaGreyColorScheme = darkColorScheme(
@@ -101,15 +150,21 @@ fun LuminaTheme(
 ) {
     val colorScheme = when (appearance) {
         AppAppearance.DARK -> LuminaDarkColorScheme
+        AppAppearance.OLED -> LuminaOledColorScheme
         AppAppearance.GREY -> LuminaGreyColorScheme
         AppAppearance.LIGHT -> LuminaLightColorScheme
+        AppAppearance.EINK -> LuminaEInkColorScheme
     }
-    MaterialTheme(
-        colorScheme = colorScheme,
-        typography = LuminaTypography,
-        shapes = LuminaShapes,
-        content = content
-    )
+    androidx.compose.runtime.CompositionLocalProvider(
+        LocalIsEInkMode provides (appearance == AppAppearance.EINK)
+    ) {
+        MaterialTheme(
+            colorScheme = colorScheme,
+            typography = LuminaTypography,
+            shapes = LuminaShapes,
+            content = content
+        )
+    }
 }
 
 enum class ReaderThemePreset(

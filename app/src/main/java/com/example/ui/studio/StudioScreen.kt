@@ -1,7 +1,9 @@
 package com.example.ui.studio
 
 import android.content.Intent
+import android.net.Uri
 import android.provider.OpenableColumns
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -29,6 +31,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CallMerge
 import androidx.compose.material.icons.rounded.CallSplit
 import androidx.compose.material.icons.rounded.CloudDone
@@ -37,6 +41,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -45,6 +50,7 @@ import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Gesture
 import androidx.compose.material.icons.rounded.Lock
+import kotlinx.coroutines.launch
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import com.example.data.AiProviderPreset
@@ -224,12 +230,34 @@ private fun ConvertAndEpubToolsTab(
     viewModel: LuminaViewModel,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var customTitle by remember { mutableStateOf("") }
     var customAuthor by remember { mutableStateOf("") }
     val selectedIds = remember { mutableStateListOf<Long>() }
     var mergeTitle by remember { mutableStateOf("") }
     var splitStart by remember { mutableStateOf("1") }
     var splitEnd by remember { mutableStateOf("2") }
+    var repairStatus by remember { mutableStateOf("") }
+    var isRepairing by remember { mutableStateOf(false) }
+
+    val repairPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            isRepairing = true
+            repairStatus = "Repairing EPUB archive…"
+            scope.launch {
+                val res = viewModel.repairEpubFromUri(context, uri)
+                repairStatus = if (res.success && res.outputFile != null) {
+                    "${res.message}\nSaved to: ${res.outputFile.name}"
+                } else {
+                    res.message
+                }
+                isRepairing = false
+                viewModel.showToast(if (res.success) "EPUB repaired!" else "Repair failed")
+            }
+        }
+    }
 
     val batchPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
@@ -327,6 +355,40 @@ private fun ConvertAndEpubToolsTab(
             Text("Split Selected Range to EPUB")
         }
     }
+
+    StudioCard(title = "Auto-Repair Broken EPUB") {
+        Text(
+            "Fixes missing or compressed mimetype headers, restores container.xml pointers, and strips illegal XML control characters.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        OutlinedButton(
+            onClick = { repairPicker.launch(arrayOf("application/epub+zip", "application/octet-stream", "*/*")) },
+            enabled = !isRepairing,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("studio_repair_epub_button")
+        ) {
+            Icon(Icons.Rounded.Build, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(if (isRepairing) "Repairing…" else "Pick EPUB to Auto-Repair")
+        }
+        if (repairStatus.isNotBlank()) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    repairStatus,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(10.dp)
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -359,12 +421,38 @@ private fun WebScraperTab(
         if (initialUrl.isBlank()) null else SiteProfileCatalog.findBestProfile(initialUrl, profiles)
     }
 
+    val context = LocalContext.current
     StudioCard(title = "Web Novel Downloader & Compiler") {
         Text(
-            "Tailored selectors for ${SiteProfileCatalog.allProfiles.size} sites (NovelBin, WTR-Lab, NovelFull, Royal Road, AO3, Syosetu, SpaceBattles, & more). Includes backoff/jitter, cookie sharing & HTML sanitization.",
+            "Tailored selectors for ${SiteProfileCatalog.allProfiles.size} sites (NovelBin, WTR-Lab, NovelFull, Royal Road, AO3, Syosetu, SpaceBattles, & more). Includes backoff/jitter, cookie sharing, boilerplate scrubbing & HTML sanitization.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        OutlinedButton(
+            onClick = {
+                val opened = runCatching {
+                    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                        data = Uri.parse("package:${context.packageName}")
+                    }
+                    context.startActivity(intent)
+                }.isSuccess
+                if (!opened) {
+                    runCatching {
+                        context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    }.onFailure {
+                        viewModel.showToast("Open Android Battery settings manually to exempt Lumina")
+                    }
+                }
+            },
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("studio_battery_exempt_button")
+        ) {
+            Icon(Icons.Rounded.BatteryChargingFull, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Allow Background Scraping (Battery Exemption)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
         OutlinedTextField(
             value = initialUrl,
             onValueChange = onUrlChanged,
@@ -1060,6 +1148,50 @@ private fun StatsAndSyncTab(
             modifier = Modifier
                 .fillMaxWidth()
                 .clickable {
+                    viewModel.updateSettings { it.copy(flagSecureEnabled = !it.flagSecureEnabled) }
+                },
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Rounded.VisibilityOff, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(8.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Hide App Preview (FLAG_SECURE)", style = MaterialTheme.typography.bodyMedium)
+                Text("Blanks screenshots & Recents switcher thumbnail", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Switch(
+                checked = settings.flagSecureEnabled,
+                onCheckedChange = { c ->
+                    viewModel.updateSettings { it.copy(flagSecureEnabled = c) }
+                },
+                modifier = Modifier.testTag("studio_flag_secure_switch")
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable {
+                    viewModel.updateSettings { it.copy(hapticsEnabled = !it.hapticsEnabled) }
+                },
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Rounded.Vibration, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(8.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Subtle Haptic Ticks", style = MaterialTheme.typography.bodyMedium)
+                Text("Gentle tactile cues on page turns, bookmarks & audio toggles", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Switch(
+                checked = settings.hapticsEnabled,
+                onCheckedChange = { c ->
+                    viewModel.updateSettings { it.copy(hapticsEnabled = c) }
+                },
+                modifier = Modifier.testTag("studio_haptics_switch")
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable {
                     viewModel.updateSettings { it.copy(appLockBiometricsEnabled = !it.appLockBiometricsEnabled) }
                 },
             verticalAlignment = Alignment.CenterVertically
@@ -1175,6 +1307,39 @@ private fun StatsAndSyncTab(
                 )
             }
         }
+        val estWpm = if (totalMins > 0 && totalPages > 0) ((totalPages * 250) / totalMins).coerceIn(80, 900) else 0
+        if (estWpm > 0) {
+            Text(
+                "Estimated Pace: ~$estWpm WPM across $totalPages pages",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
+        OutlinedButton(
+            onClick = {
+                val summary = buildString {
+                    appendLine("Lumina Reading Stats")
+                    appendLine("Streak: $streak days")
+                    appendLine("Total Reading Time: ${totalMins}m")
+                    appendLine("Pages Turned: $totalPages")
+                    if (estWpm > 0) appendLine("Estimated Pace: ~$estWpm WPM")
+                }
+                val share = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "My Lumina Reading Stats")
+                    putExtra(Intent.EXTRA_TEXT, summary)
+                }
+                context.startActivity(Intent.createChooser(share, "Share Reading Stats"))
+            },
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("studio_share_stats_button")
+        ) {
+            Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Share Reading Stats Summary")
+        }
     }
 
     // WebDAV Cloud Sync & Local Backup
@@ -1212,6 +1377,45 @@ private fun StatsAndSyncTab(
             shape = RoundedCornerShape(12.dp)
         ) {
             Text("Export Local Backup (JSON)")
+        }
+    }
+
+    // Storage & Cache Manager
+    var cacheInfo by remember { mutableStateOf(com.example.engine.StorageCacheManager.inspect(context)) }
+    StudioCard(title = "Storage & Cache Manager") {
+        Text(
+            "Inspect and clear temporary scrape files, generated quote cards, and cached cover thumbnails.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            StatMetric("Temp", com.example.engine.StorageCacheManager.formatBytes(cacheInfo.tempCacheBytes))
+            StatMetric("Covers", com.example.engine.StorageCacheManager.formatBytes(cacheInfo.coverCacheBytes))
+            StatMetric("Repaired", com.example.engine.StorageCacheManager.formatBytes(cacheInfo.repairedBytes))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = {
+                    val freed = com.example.engine.StorageCacheManager.clearTempCache(context)
+                    cacheInfo = com.example.engine.StorageCacheManager.inspect(context)
+                    viewModel.showToast("Freed ${com.example.engine.StorageCacheManager.formatBytes(freed)} temp cache")
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("studio_clear_temp_cache"),
+                shape = RoundedCornerShape(12.dp)
+            ) { Text("Clear Temp") }
+            OutlinedButton(
+                onClick = {
+                    val freed = com.example.engine.StorageCacheManager.clearCoverCache(context)
+                    cacheInfo = com.example.engine.StorageCacheManager.inspect(context)
+                    viewModel.showToast("Freed ${com.example.engine.StorageCacheManager.formatBytes(freed)} cover cache")
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("studio_clear_cover_cache"),
+                shape = RoundedCornerShape(12.dp)
+            ) { Text("Clear Covers") }
         }
     }
 }

@@ -124,10 +124,28 @@ object WebNovelScraper {
                 client.newCall(reqBuilder.build()).execute().use { resp ->
                     if (resp.code == 429 || resp.code == 503) {
                         attempt++
-                        val jitter = Random.nextLong(250L, 750L)
-                        delay(backoffMs + jitter)
+                        val retryAfterSec = resp.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 30L)
+                        val waitMs = if (retryAfterSec != null) retryAfterSec * 1000L else backoffMs + Random.nextLong(250L, 750L)
+                        val peekBody = if (resp.code == 503) runCatching { resp.peekBody(1024).string() }.getOrDefault("") else ""
+                        if (resp.code == 503 && (peekBody.contains("cf-browser-verification", true) || peekBody.contains("cloudflare", true))) {
+                            AppErrorDiagnostics.log("Scraper", "Cloudflare challenge (503) on $url")
+                            return@withContext Result.failure(
+                                Exception("Cloudflare/CAPTCHA challenge detected (HTTP 503). Open this link in the Browser tab, solve the check, and retry to reuse cookies.")
+                            )
+                        }
+                        delay(waitMs)
                         backoffMs *= 2
                         return@use null
+                    }
+                    if (resp.code == 403) {
+                        val peekBody = runCatching { resp.peekBody(2048).string() }.getOrDefault("")
+                        if (peekBody.contains("cloudflare", true) || peekBody.contains("captcha", true) || peekBody.contains("attention required", true)) {
+                            AppErrorDiagnostics.log("Scraper", "Anti-bot challenge (403) on $url")
+                            return@withContext Result.failure(
+                                Exception("Anti-bot verification required (HTTP 403). Open this site in the Browser tab to solve the challenge and share cookies.")
+                            )
+                        }
+                        return@withContext Result.failure(Exception("HTTP 403: Access denied by site."))
                     }
                     if (!resp.isSuccessful) {
                         return@withContext Result.failure(Exception("HTTP ${resp.code}: ${resp.message}"))
@@ -139,6 +157,7 @@ object WebNovelScraper {
             } catch (e: Exception) {
                 attempt++
                 if (attempt >= maxRetries) {
+                    AppErrorDiagnostics.log("Scraper", "Fetch failed ($url): ${e.message}")
                     return@withContext Result.failure(e)
                 }
                 delay(backoffMs + Random.nextLong(200L, 600L))
@@ -224,7 +243,7 @@ object WebNovelScraper {
             ?: "Web Novel"
 
         val extracted = SiteAdapterEngine.extractChapter(targetUrl, sanitized, cleanTitle, adapter)
-        val excerpt = extracted.content.take(520)
+        val excerpt = BoilerplateScrubber.clean(extracted.content).take(520)
 
         // Use the dedicated per-site chapter discovery adapter (AJAX, threadmarks, dropdown, navigate, etc.)
         val chapterLinks = SiteAdapterEngine.discoverChapters(
@@ -321,15 +340,16 @@ object WebNovelScraper {
                 val res = fetchWithBackoff(chUrl, cookies, effectiveUa)
                 val raw = res.getOrNull().orEmpty()
                 val extracted = SiteAdapterEngine.extractChapter(chUrl, raw, chTitle, adapter)
+                val cleanedContent = BoilerplateScrubber.clean(extracted.content)
                 val isDup = !seenTitles.add(extracted.title.lowercase())
                 val chapter = ChapterEntity(
                     bookId = 0L,
                     chapterIndex = startChapter - 1 + idx,
                     title = extracted.title,
-                    content = extracted.content,
+                    content = cleanedContent,
                     sourceUrl = chUrl,
-                    wordCount = extracted.wordCount,
-                    isBroken = res.isFailure || extracted.content.length < 40,
+                    wordCount = cleanedContent.split(Regex("\\s+")).count { it.isNotBlank() },
+                    isBroken = res.isFailure || cleanedContent.length < 40,
                     isDuplicate = isDup
                 )
                 chapters.add(chapter)
@@ -349,16 +369,17 @@ object WebNovelScraper {
                 val res = fetchWithBackoff(currentUrl, cookies, effectiveUa)
                 val raw = res.getOrNull().orEmpty()
                 val extracted = SiteAdapterEngine.extractChapter(currentUrl, raw, "Chapter ${startChapter + count}", adapter)
+                val cleanedContent = BoilerplateScrubber.clean(extracted.content)
                 val isDup = !seenTitles.add(extracted.title.lowercase())
                 chapters.add(
                     ChapterEntity(
                         bookId = 0L,
                         chapterIndex = startChapter - 1 + count,
                         title = extracted.title,
-                        content = extracted.content,
+                        content = cleanedContent,
                         sourceUrl = currentUrl,
-                        wordCount = extracted.wordCount,
-                        isBroken = res.isFailure || extracted.content.length < 40,
+                        wordCount = cleanedContent.split(Regex("\\s+")).count { it.isNotBlank() },
+                        isBroken = res.isFailure || cleanedContent.length < 40,
                         isDuplicate = isDup
                     )
                 )
@@ -430,16 +451,17 @@ object WebNovelScraper {
                 val res = fetchWithBackoff(chUrl, cookies, effectiveUa)
                 val raw = res.getOrNull().orEmpty()
                 val extracted = SiteAdapterEngine.extractChapter(chUrl, raw, chTitle, adapter)
+                val cleanedContent = BoilerplateScrubber.clean(extracted.content)
                 val isDup = !seenTitles.add(extracted.title.lowercase())
                 chapters.add(
                     ChapterEntity(
                         bookId = 0L,
                         chapterIndex = idx,
                         title = extracted.title,
-                        content = extracted.content,
+                        content = cleanedContent,
                         sourceUrl = chUrl,
-                        wordCount = extracted.wordCount,
-                        isBroken = res.isFailure || extracted.content.length < 40,
+                        wordCount = cleanedContent.split(Regex("\\s+")).count { it.isNotBlank() },
+                        isBroken = res.isFailure || cleanedContent.length < 40,
                         isDuplicate = isDup
                     )
                 )
@@ -466,17 +488,18 @@ object WebNovelScraper {
             val raw = res.getOrNull().orEmpty()
             val (sanitized, _) = EpubEngine.sanitizeHtml(raw)
             val extracted = SiteAdapterEngine.extractChapter(currentUrl, sanitized, "Chapter ${count + 1}", adapter)
-            if (extracted.content.length >= 80 || count == 0) {
+            val cleanedContent = BoilerplateScrubber.clean(extracted.content)
+            if (cleanedContent.length >= 80 || count == 0) {
                 val isDup = !seenTitles.add(extracted.title.lowercase())
                 chapters.add(
                     ChapterEntity(
                         bookId = 0L,
                         chapterIndex = chapters.size,
                         title = extracted.title,
-                        content = extracted.content,
+                        content = cleanedContent,
                         sourceUrl = currentUrl,
-                        wordCount = extracted.wordCount,
-                        isBroken = res.isFailure || extracted.content.length < 40,
+                        wordCount = cleanedContent.split(Regex("\\s+")).count { it.isNotBlank() },
+                        isBroken = res.isFailure || cleanedContent.length < 40,
                         isDuplicate = isDup
                     )
                 )

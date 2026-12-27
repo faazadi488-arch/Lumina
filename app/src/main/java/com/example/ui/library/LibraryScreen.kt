@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -45,28 +46,36 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Book
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Contrast
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.Sort
 import androidx.compose.material.icons.rounded.Tonality
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -77,6 +86,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -100,11 +110,16 @@ import com.example.data.BookEntity
 import com.example.data.CollectionEntity
 import com.example.data.ReaderSettings
 import com.example.data.ReadingStatEntity
+import com.example.engine.BookMetaStore
+import com.example.engine.BookReadingStatus
+import com.example.engine.BookUserMeta
 import com.example.engine.DeviceLibraryScanner
 import com.example.ui.LuminaViewModel
 import com.example.ui.theme.AppAppearance
+import kotlinx.coroutines.launch
 import java.io.File
 import java.time.LocalDate
+import kotlin.math.abs
 
 enum class LibrarySortMode(val label: String) {
     RECENT("Recent"),
@@ -119,7 +134,7 @@ enum class LibrarySortMode(val label: String) {
     NEWEST("Newest"),
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun LibraryScreen(
     books: List<BookEntity>,
@@ -132,13 +147,18 @@ fun LibraryScreen(
     onOpenUrlInScraper: (String) -> Unit,
     onOpenGuide: () -> Unit,
     onOpenApiKeys: () -> Unit = {},
+    onOpenSearch: () -> Unit = {},
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val userMetaMap = remember(settings.bookMetaJson) { BookMetaStore.parse(settings.bookMetaJson) }
     var searchQuery by remember { mutableStateOf("") }
     var selectedCollection by remember { mutableStateOf("All") }
     var selectedSortMode by remember { mutableStateOf(LibrarySortMode.RECENT) }
     var selectedTags by remember { mutableStateOf(setOf<String>()) }
     var showTagsRow by remember { mutableStateOf(false) }
+    var showImportSheet by remember { mutableStateOf(false) }
+    var showStreakDialog by remember { mutableStateOf(false) }
     var showNewCollectionDialog by remember { mutableStateOf(false) }
     var showFoldersDialog by remember { mutableStateOf(false) }
     var showPinDialog by remember { mutableStateOf(false) }
@@ -264,14 +284,18 @@ fun LibraryScreen(
     }
 
     val nextAppearance = when (AppAppearance.fromId(settings.appAppearance)) {
-        AppAppearance.DARK -> AppAppearance.GREY
+        AppAppearance.DARK -> AppAppearance.OLED
+        AppAppearance.OLED -> AppAppearance.GREY
         AppAppearance.GREY -> AppAppearance.LIGHT
-        AppAppearance.LIGHT -> AppAppearance.DARK
+        AppAppearance.LIGHT -> AppAppearance.EINK
+        AppAppearance.EINK -> AppAppearance.DARK
     }
     val appearanceIcon = when (AppAppearance.fromId(settings.appAppearance)) {
         AppAppearance.DARK -> Icons.Rounded.DarkMode
+        AppAppearance.OLED -> Icons.Rounded.Contrast
         AppAppearance.GREY -> Icons.Rounded.Tonality
         AppAppearance.LIGHT -> Icons.Rounded.LightMode
+        AppAppearance.EINK -> Icons.Rounded.Contrast
     }
 
     Column(
@@ -302,11 +326,13 @@ fun LibraryScreen(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
-                // Daily reading streak pill
+                // Interactive daily reading streak pill (tap to view streak, progress & daily goal)
                 Surface(
+                    onClick = { showStreakDialog = true },
                     shape = CircleShape,
                     color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+                    modifier = Modifier.testTag("library_streak_button")
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
@@ -333,20 +359,9 @@ fun LibraryScreen(
                         )
                     }
                 }
-                // Primary Import pill button (guaranteed >= 48dp touch height via heightIn)
+                // Primary Import pill button — opens File vs. Folder chooser sheet
                 Surface(
-                    onClick = {
-                        filePicker.launch(
-                            arrayOf(
-                                "application/epub+zip",
-                                "text/plain",
-                                "text/html",
-                                "text/markdown",
-                                "application/octet-stream",
-                                "*/*"
-                            )
-                        )
-                    },
+                    onClick = { showImportSheet = true },
                     shape = CircleShape,
                     color = MaterialTheme.colorScheme.primary,
                     modifier = Modifier
@@ -648,6 +663,7 @@ fun LibraryScreen(
                     items(filteredBooks, key = { it.id }) { book ->
                         BookGridCard(
                             book = book,
+                            userMeta = userMetaMap[book.id],
                             onClick = { onOpenBook(book.id) },
                             onMore = { bookForOptions = book }
                         )
@@ -699,6 +715,164 @@ fun LibraryScreen(
                 }
             }
         }
+    }
+
+    // Import Chooser Sheet: Import by Files OR Import Folder(s)
+    if (showImportSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showImportSheet = false },
+            containerColor = MaterialTheme.colorScheme.surface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("Import Books", style = MaterialTheme.typography.headlineMedium)
+                Text(
+                    "Choose individual files or add entire folders. Lumina links them instantly without copying files and tags them in the background.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Surface(
+                    onClick = {
+                        showImportSheet = false
+                        filePicker.launch(
+                            arrayOf(
+                                "application/epub+zip",
+                                "application/pdf",
+                                "text/plain",
+                                "text/html",
+                                "text/markdown",
+                                "application/octet-stream",
+                                "*/*"
+                            )
+                        )
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("import_choice_files")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.size(44.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(Icons.Rounded.InsertDriveFile, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                            }
+                        }
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Import by File", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            Text("Pick one or more EPUB, PDF, TXT, MD, or HTML files", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+                Surface(
+                    onClick = {
+                        showImportSheet = false
+                        showFoldersDialog = true
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("import_choice_folder")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier.size(44.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, tint = MaterialTheme.colorScheme.onSecondaryContainer)
+                            }
+                        }
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Import Folder(s)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                if (scanFolders.isEmpty()) "Add one or multiple book folders for fast scanning"
+                                else "${scanFolders.size} folder${if (scanFolders.size == 1) "" else "s"} added — manage or add more",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+        }
+    }
+
+    // Interactive Reading Streak & Daily Goal Dialog (explains the "10d" ring pill!)
+    if (showStreakDialog) {
+        val totalMins = remember(stats) { (stats.sumOf { it.readingSeconds } / 60L).toInt() }
+        val totalPages = remember(stats) { stats.sumOf { it.pagesTurned } }
+        val goalMins = settings.dailyGoalMinutes.coerceAtLeast(1)
+        AlertDialog(
+            onDismissRequest = { showStreakDialog = false },
+            title = { Text("Reading Streak: $streakDays day${if (streakDays == 1) "" else "s"}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        "The \"${streakDays}d\" badge tracks how many days in a row you've read in Lumina. The ring fills up as you hit today's reading goal.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("Today's Goal", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                            Text("$todayMinutes / $goalMins min", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                        }
+                        LinearProgressIndicator(
+                            progress = { goalProgress },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(CircleShape)
+                        )
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Column {
+                            Text("${totalMins}m", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.primary)
+                            Text("Total Read Time", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text("$totalPages", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.primary)
+                            Text("Pages Turned", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(15, 30, 45, 60).forEach { mins ->
+                            FilterChip(
+                                selected = settings.dailyGoalMinutes == mins,
+                                onClick = { viewModel.updateSettings { it.copy(dailyGoalMinutes = mins) } },
+                                label = { Text("${mins}m goal", maxLines = 1) }
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { showStreakDialog = false }) { Text("Done") }
+            }
+        )
     }
 
     // Fast Scan Folders Manager Dialog (supports adding as many folders as desired)
@@ -828,24 +1002,65 @@ fun LibraryScreen(
 
     // Book Options / Metadata Editor Dialog
     bookForOptions?.let { book ->
+        val existingMeta = userMetaMap[book.id] ?: BookUserMeta()
         var title by remember { mutableStateOf(book.title) }
         var author by remember { mutableStateOf(book.author) }
         var tags by remember { mutableStateOf(book.tags) }
         var collection by remember { mutableStateOf(book.collectionName) }
         var isHidden by remember { mutableStateOf(book.isHidden) }
+        var statusName by remember { mutableStateOf(existingMeta.status) }
+        var starRating by remember { mutableStateOf(existingMeta.rating) }
+        var privateNote by remember { mutableStateOf(existingMeta.note) }
 
         AlertDialog(
             onDismissRequest = { bookForOptions = null },
-            title = { Text("Edit Metadata & Actions") },
+            title = { Text("Book Details & Actions") },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    Text("Reading Status", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        BookReadingStatus.entries.forEach { st ->
+                            FilterChip(
+                                selected = statusName.equals(st.name, ignoreCase = true),
+                                onClick = { statusName = st.name },
+                                label = { Text(st.label, style = MaterialTheme.typography.labelSmall, maxLines = 1) }
+                            )
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Rating", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(end = 6.dp))
+                        (1..5).forEach { star ->
+                            IconButton(
+                                onClick = { starRating = if (starRating == star) 0 else star },
+                                modifier = Modifier.testTag("book_rate_star_$star")
+                            ) {
+                                Icon(
+                                    imageVector = if (star <= starRating) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                    contentDescription = "Rate $star stars",
+                                    tint = if (star <= starRating) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
+                    }
                     OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("Title") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = author, onValueChange = { author = it }, label = { Text("Author") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = tags, onValueChange = { tags = it }, label = { Text("Tags (comma separated)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = collection, onValueChange = { collection = it }, label = { Text("Collection") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        value = privateNote,
+                        onValueChange = { privateNote = it },
+                        label = { Text("Private Notes") },
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Move to Private Shelf", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                         Switch(checked = isHidden, onCheckedChange = { isHidden = it })
@@ -858,6 +1073,43 @@ fun LibraryScreen(
                             Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("Auto-Tag", maxLines = 1)
+                        }
+                        TextButton(onClick = {
+                            scope.launch {
+                                val md = viewModel.getHighlightsMarkdown(book.id)
+                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/markdown"
+                                    putExtra(Intent.EXTRA_SUBJECT, "${book.title} — Highlights")
+                                    putExtra(Intent.EXTRA_TEXT, md)
+                                }
+                                context.startActivity(Intent.createChooser(sendIntent, "Export Highlights (Markdown)"))
+                            }
+                            bookForOptions = null
+                        }) {
+                            Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Export MD", maxLines = 1)
+                        }
+                        if (book.filePath.endsWith(".epub", ignoreCase = true) && File(book.filePath).exists()) {
+                            TextButton(onClick = {
+                                scope.launch {
+                                    val res = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                        com.example.engine.EpubMetadataWriter.updateMetadata(
+                                            epubFile = File(book.filePath),
+                                            newTitle = title,
+                                            newAuthor = author,
+                                            newDescription = privateNote.ifBlank { book.description }
+                                        )
+                                    }
+                                    viewModel.updateBookMetadata(book, title, author, tags, collection, isHidden)
+                                    viewModel.showToast(res.getOrElse { "EPUB write failed: ${it.message}" })
+                                }
+                                bookForOptions = null
+                            }) {
+                                Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Write OPF", maxLines = 1)
+                            }
                         }
                         if (book.sourceUrl.isNotBlank()) {
                             TextButton(onClick = { viewModel.checkNovelUpdates(book); bookForOptions = null }) {
@@ -877,6 +1129,10 @@ fun LibraryScreen(
             confirmButton = {
                 Button(onClick = {
                     viewModel.updateBookMetadata(book, title, author, tags, collection, isHidden)
+                    viewModel.updateBookUserMeta(
+                        book.id,
+                        BookUserMeta(status = statusName, rating = starRating, note = privateNote)
+                    )
                     bookForOptions = null
                 }) { Text("Save") }
             },
@@ -990,6 +1246,7 @@ private fun ContinueReadingHeroCard(
 @Composable
 private fun BookGridCard(
     book: BookEntity,
+    userMeta: BookUserMeta? = null,
     onClick: () -> Unit,
     onMore: () -> Unit,
 ) {
@@ -1002,6 +1259,19 @@ private fun BookGridCard(
     val progress = if (book.totalChapters > 0) {
         ((book.lastChapterIndex + 0.1f) / book.totalChapters).coerceIn(0f, 1f)
     } else 0f
+
+    val coverGradient = remember(book.title) {
+        val palettes = listOf(
+            Color(0xFF1F2A44) to Color(0xFF111622),
+            Color(0xFF3A2230) to Color(0xFF1A1017),
+            Color(0xFF1D3532) to Color(0xFF0E1B19),
+            Color(0xFF3B2B1E) to Color(0xFF1B140E),
+            Color(0xFF282342) to Color(0xFF131122),
+            Color(0xFF243440) to Color(0xFF10181F)
+        )
+        val idx = abs(book.title.hashCode()) % palettes.size
+        Brush.linearGradient(colors = listOf(palettes[idx].first, palettes[idx].second))
+    }
 
     Surface(
         onClick = onClick,
@@ -1028,32 +1298,39 @@ private fun BookGridCard(
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
-                    Column(
+                    Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(start = 14.dp, end = 40.dp, top = 14.dp, bottom = 14.dp),
-                        verticalArrangement = Arrangement.SpaceBetween
+                            .background(coverGradient)
                     ) {
-                        Text(
-                            book.seriesName.ifBlank { "EPUB" }.uppercase(),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            book.title,
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 4,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            book.author,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(start = 14.dp, end = 40.dp, top = 16.dp, bottom = 14.dp),
+                            verticalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                book.seriesName.ifBlank { book.tags.substringBefore(',').trim().ifBlank { "EPUB" } }.uppercase(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFFF5B041),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                book.title,
+                                style = MaterialTheme.typography.titleLarge,
+                                color = Color(0xFFF6F1E7),
+                                maxLines = 4,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                book.author.ifBlank { "Unknown" },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFFCFC7B8),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
                 if (book.seriesName.isNotBlank()) {
@@ -1127,18 +1404,40 @@ private fun BookGridCard(
                         it.isNotBlank() && !it.equals("EPUB", true) && !it.equals("PDF", true) && !it.equals("Imported", true)
                     }
                 }
-                if (!topTag.isNullOrBlank()) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
-                        shape = RoundedCornerShape(6.dp)
-                    ) {
+                val statusLabel = userMeta?.let { BookReadingStatus.fromName(it.status)?.label }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (!topTag.isNullOrBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier.weight(1f, fill = false)
+                        ) {
+                            Text(
+                                "#$topTag",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    if (userMeta != null && userMeta.rating > 0) {
                         Text(
-                            "#$topTag",
+                            "★${userMeta.rating}",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1
+                        )
+                    } else if (statusLabel != null && statusLabel != "Reading") {
+                        Text(
+                            statusLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
                         )
                     }
                 }

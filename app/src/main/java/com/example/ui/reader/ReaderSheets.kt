@@ -70,6 +70,9 @@ fun DisplaySettingsSheetContent(
     settings: ReaderSettings,
     onUpdate: ((ReaderSettings) -> ReaderSettings) -> Unit,
     onApplyProfile: (ReadingProfile) -> Unit,
+    readingRulerEnabled: Boolean = false,
+    onToggleReadingRuler: (Boolean) -> Unit = {},
+    onOpenRsvp: () -> Unit = {},
 ) {
     Column(
         modifier = Modifier
@@ -202,6 +205,28 @@ fun DisplaySettingsSheetContent(
         SettingToggleRow("Hand Gestures", "Swipe page/chapter, pinch font size, edge dim & brightness, 2-finger play/pause", settings.gesturesEnabled) { c ->
             onUpdate { it.copy(gesturesEnabled = c) }
         }
+        SettingToggleRow("RTL Reading Direction", "Right-to-left layout for Arabic, Hebrew, or translated manga prose", settings.rtlReading) { c ->
+            onUpdate { it.copy(rtlReading = c) }
+        }
+        SettingToggleRow("Subtle Haptic Ticks", "Gentle tactile feedback on page turns, bookmarks & audio toggles", settings.hapticsEnabled) { c ->
+            onUpdate { it.copy(hapticsEnabled = c) }
+        }
+        SettingToggleRow("Reading Ruler / Focus Line", "Draggable horizontal band dimming surrounding lines for focus", readingRulerEnabled) { c ->
+            onToggleReadingRuler(c)
+        }
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        Text("RSVP Speed Reading", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        SettingSliderRow("RSVP Speed", "${settings.rsvpWpm} WPM", settings.rsvpWpm.toFloat(), 150f..700f) { v ->
+            onUpdate { it.copy(rsvpWpm = (v.toInt() / 10) * 10) }
+        }
+        androidx.compose.material3.Button(
+            onClick = onOpenRsvp,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Open RSVP Speed Reader")
+        }
 
         Spacer(Modifier.height(24.dp))
     }
@@ -292,6 +317,30 @@ fun AudioStudioSheetContent(
         }
         SettingToggleRow("Dialogue Voice Shift", "Subtle pitch shift for quoted speech", settings.ttsDialogueVoiceShift) { c ->
             onUpdate { it.copy(ttsDialogueVoiceShift = c) }
+        }
+        val audioCtx = androidx.compose.ui.platform.LocalContext.current
+        androidx.compose.material3.OutlinedButton(
+            onClick = {
+                val opened = runCatching {
+                    audioCtx.startActivity(
+                        android.content.Intent("com.android.settings.panel.action.MEDIA_OUTPUT")
+                            .putExtra("com.android.settings.panel.extra.PACKAGE_NAME", audioCtx.packageName)
+                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }.isSuccess
+                if (!opened) {
+                    runCatching {
+                        audioCtx.startActivity(
+                            android.content.Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS)
+                                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    }
+                }
+            },
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Switch Audio Output / Bluetooth Speaker")
         }
         SettingToggleRow("Smart Clutter Auto-Skip", "Bypass author notes, ***, --- lines", settings.ttsAutoSkipClutter) { c ->
             onUpdate { it.copy(ttsAutoSkipClutter = c) }
@@ -395,6 +444,8 @@ fun ReaderToolsSheetContent(
     isSummarizing: Boolean,
     targetLanguage: String,
     aiNotice: String,
+    chapters: List<ChapterEntity> = emptyList(),
+    onJumpToChapter: (Int) -> Unit = {},
     onSelectLanguage: (String) -> Unit,
     onSummarize: () -> Unit,
     onDeleteHighlight: (HighlightEntity) -> Unit,
@@ -407,6 +458,8 @@ fun ReaderToolsSheetContent(
     var newTerm by remember { mutableStateOf("") }
     var newRole by remember { mutableStateOf("Character") }
     var newStats by remember { mutableStateOf("") }
+    var inBookQuery by remember { mutableStateOf("") }
+    var useRegex by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -418,12 +471,65 @@ fun ReaderToolsSheetContent(
         Text("Notes, X-Ray & Tools", style = MaterialTheme.typography.headlineMedium)
 
         Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("Notes", "Glossary & Stats", "Recap & Translate").forEachIndexed { idx, label ->
+            listOf("Notes", "Glossary & Stats", "Recap & Translate", "Find in Book").forEachIndexed { idx, label ->
                 FilterChip(selected = activeTab == idx, onClick = { activeTab = idx }, label = { Text(label) })
             }
         }
 
         when (activeTab) {
+            3 -> {
+                OutlinedTextField(
+                    value = inBookQuery,
+                    onValueChange = { inBookQuery = it },
+                    label = { Text(if (useRegex) "Regex pattern in this book" else "Find in this book") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                SettingToggleRow("Use Regex Matching", "Enable regular expressions like \\bdragon\\b", useRegex) { useRegex = it }
+                val matches = remember(inBookQuery, useRegex, chapters) {
+                    val q = inBookQuery.trim()
+                    if (q.length < 2) emptyList()
+                    else {
+                        val regex = if (useRegex) runCatching { Regex(q, RegexOption.IGNORE_CASE) }.getOrNull() else null
+                        if (useRegex && regex == null) emptyList()
+                        else chapters.mapIndexedNotNull { idx, ch ->
+                            val foundRange = if (regex != null) {
+                                regex.find(ch.content)?.range
+                            } else {
+                                val pos = ch.content.indexOf(q, ignoreCase = true)
+                                if (pos >= 0) pos until (pos + q.length) else null
+                            }
+                            if (foundRange != null) {
+                                val start = (foundRange.first - 40).coerceAtLeast(0)
+                                val end = (foundRange.last + 70).coerceAtMost(ch.content.length)
+                                val excerpt = ch.content.substring(start, end).replace('\n', ' ').trim()
+                                Triple(idx, ch.title, excerpt)
+                            } else null
+                        }.take(25)
+                    }
+                }
+                if (inBookQuery.length >= 2 && matches.isEmpty()) {
+                    Text(
+                        if (useRegex && runCatching { Regex(inBookQuery.trim()) }.isFailure) "Invalid regex pattern."
+                        else "No matches found in this book.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                matches.forEach { (idx, chTitle, excerpt) ->
+                    Surface(
+                        onClick = { onJumpToChapter(idx) },
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text("Ch. ${idx + 1} · $chTitle", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                            Text("…$excerpt…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
+                        }
+                    }
+                }
+            }
             0 -> {
                 val visible = highlights.filter { it.chapterIndex <= chapterIndex }
                 val spoilerHidden = highlights.size - visible.size

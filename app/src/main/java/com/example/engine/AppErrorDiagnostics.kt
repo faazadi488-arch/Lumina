@@ -17,6 +17,34 @@ data class AppErrorReport(
 
 object AppErrorDiagnostics {
 
+    private const val MAX_LOG_LINES = 80
+    private val ringLog = ArrayDeque<String>(MAX_LOG_LINES)
+    private val secretPatterns = listOf(
+        Regex("""(sk-[A-Za-z0-9_\-]{12,})"""),
+        Regex("""(AIza[0-9A-Za-z_\-]{20,})"""),
+        Regex("""(gsk_[A-Za-z0-9_\-]{16,})"""),
+        Regex("""(Bearer\s+)[A-Za-z0-9._\-]+""", RegexOption.IGNORE_CASE),
+        Regex("""(password|api[_-]?key|token)\s*[:=]\s*\S+""", RegexOption.IGNORE_CASE),
+    )
+
+    fun scrubSecrets(raw: String): String {
+        var out = raw
+        secretPatterns.forEach { rx ->
+            out = out.replace(rx, "[REDACTED]")
+        }
+        return out
+    }
+
+    @Synchronized
+    fun log(tag: String, message: String) {
+        val ts = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+        if (ringLog.size >= MAX_LOG_LINES) ringLog.removeFirst()
+        ringLog.addLast("$ts [$tag] ${scrubSecrets(message).take(220)}")
+    }
+
+    @Synchronized
+    fun formatLogSnapshot(): String = ringLog.joinToString("\n")
+
     /**
      * Turns raw HTTP/network/HTML extraction exceptions or empty results into a crystal-clear
      * explanation telling the user *why* extraction failed and what to do next.

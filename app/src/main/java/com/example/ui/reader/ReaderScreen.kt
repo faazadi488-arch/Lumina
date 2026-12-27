@@ -17,12 +17,20 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -59,6 +67,7 @@ import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -70,9 +79,21 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.window.Dialog
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -147,14 +168,22 @@ fun ReaderScreen(
     }
     val paragraphs = allChapterParagraphs.getOrNull(readerState.currentChapterIndex) ?: emptyList()
 
+    val haptic = LocalHapticFeedback.current
+    val readerFocusRequester = remember { FocusRequester() }
     var showChrome by remember { mutableStateOf(true) }
     var activeSheet by remember { mutableStateOf(ReaderSheet.NONE) }
     var dimLocked by remember { mutableStateOf(false) }
+    var showRsvpOverlay by remember { mutableStateOf(false) }
+    var readingRulerEnabled by remember { mutableStateOf(false) }
+    var rulerCenterFraction by remember { mutableFloatStateOf(0.45f) }
+    var searchBackQuery by remember { mutableStateOf<String?>(null) }
+    var searchMatchedParagraph by remember { mutableIntStateOf(-1) }
     var zoomedImagePath by remember { mutableStateOf<String?>(null) }
     var footnotePreview by remember { mutableStateOf<String?>(null) }
     // Triple(chapterIndex, paragraphIndex, text)
     var selectedParagraphForAction by remember { mutableStateOf<Triple<Int, Int, String>?>(null) }
     var pageIndex by remember(chapter?.id) { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) { runCatching { readerFocusRequester.requestFocus() } }
 
     // Collapsible floating TTS mini-menu state (auto-opens when TTS begins speaking!)
     var ttsMenuActive by remember { mutableStateOf(false) }
@@ -197,6 +226,33 @@ fun ReaderScreen(
     val useInfiniteScroll = !isPaginated && settings.infiniteChapterScroll
     val paragraphsPerPage = 6
     val totalPages = ((paragraphs.size + paragraphsPerPage - 1) / paragraphsPerPage).coerceAtLeast(1)
+
+    LaunchedEffect(bookId, readerState.chapters.size) {
+        if (readerState.chapters.isEmpty()) return@LaunchedEffect
+        val jump = viewModel.consumeSearchJump(bookId) ?: return@LaunchedEffect
+        searchBackQuery = jump.query
+        val targetCh = jump.chapterIndex.coerceIn(0, readerState.chapters.lastIndex)
+        if (readerState.currentChapterIndex != targetCh) {
+            viewModel.selectChapter(targetCh)
+        }
+        val chParagraphs = allChapterParagraphs.getOrNull(targetCh).orEmpty()
+        val needle = jump.query.trim().removePrefix("#").removePrefix("tag:").trim()
+        val matchedIdx = if (needle.length >= 2) {
+            chParagraphs.indexOfFirst { it.contains(needle, ignoreCase = true) }
+        } else -1
+        if (matchedIdx >= 0) {
+            searchMatchedParagraph = matchedIdx
+            delay(120L)
+            if (isPaginated) {
+                pageIndex = (matchedIdx / paragraphsPerPage).coerceIn(0, (totalPages - 1).coerceAtLeast(0))
+            } else {
+                listState.animateScrollToItem((matchedIdx + 1).coerceAtLeast(0))
+            }
+            flashHud("Jumped to \"$needle\"")
+            delay(3000L)
+            searchMatchedParagraph = -1
+        }
+    }
 
     // Contiguous loaded chapter range for Infinite Scroll mode
     var loadedStartChapterIdx by remember(bookId) { mutableIntStateOf(readerState.currentChapterIndex) }
@@ -316,25 +372,31 @@ fun ReaderScreen(
             if (forward) {
                 if (pageIndex < totalPages - 1) {
                     pageIndex++
+                    if (settings.hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     viewModel.recordPageTurn()
                 } else if (readerState.currentChapterIndex + 1 < readerState.chapters.size) {
+                    if (settings.hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     viewModel.selectChapter(readerState.currentChapterIndex + 1)
                     flashHud("Next chapter")
                 }
             } else {
                 if (pageIndex > 0) {
                     pageIndex--
+                    if (settings.hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     viewModel.recordPageTurn()
                 } else if (readerState.currentChapterIndex > 0) {
+                    if (settings.hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     viewModel.selectChapter(readerState.currentChapterIndex - 1)
                     flashHud("Previous chapter")
                 }
             }
         } else {
             if (forward && readerState.currentChapterIndex + 1 < readerState.chapters.size) {
+                if (settings.hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                 viewModel.selectChapter(readerState.currentChapterIndex + 1)
                 flashHud("Next chapter")
             } else if (!forward && readerState.currentChapterIndex > 0) {
+                if (settings.hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                 viewModel.selectChapter(readerState.currentChapterIndex - 1)
                 flashHud("Previous chapter")
             }
@@ -406,6 +468,32 @@ fun ReaderScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(theme.background)
+            .focusRequester(readerFocusRequester)
+            .focusable()
+            .onKeyEvent { keyEvent ->
+                if (keyEvent.type != KeyEventType.KeyDown) return@onKeyEvent false
+                when (keyEvent.key) {
+                    Key.PageDown, Key.DirectionRight, Key.Spacebar -> {
+                        turnPageOrChapter(forward = true); true
+                    }
+                    Key.PageUp, Key.DirectionLeft -> {
+                        turnPageOrChapter(forward = false); true
+                    }
+                    Key.B -> {
+                        val sample = paragraphs.getOrNull(ttsState.paragraphIndex).orEmpty().take(90)
+                        viewModel.addHighlight(ttsState.paragraphIndex, sample, "", 0, isBookmark = true)
+                        if (settings.hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        flashHud("Bookmarked")
+                        true
+                    }
+                    Key.P, Key.MediaPlayPause -> {
+                        if (settings.hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        viewModel.ttsEngine.togglePlayPause()
+                        true
+                    }
+                    else -> false
+                }
+            }
             // Multi-touch hand gestures (pinch to resize text, 2-finger tap for Play/Pause, swipe left/right for page/chapter)
             .pointerInput(settings.gesturesEnabled, isPaginated, pageIndex, totalPages, readerState.currentChapterIndex, readerState.chapters.size) {
                 if (!settings.gesturesEnabled) return@pointerInput
@@ -461,7 +549,10 @@ fun ReaderScreen(
     ) {
         val isDualPage = settings.dualPageLandscape && maxWidth >= 680.dp && isPaginated
 
-        // Main Distraction-Free Reading Surface
+        // Main Distraction-Free Reading Surface (supports RTL direction for Persian/Arabic/Hebrew)
+        CompositionLocalProvider(
+            LocalLayoutDirection provides if (settings.rtlReading) LayoutDirection.Rtl else LayoutDirection.Ltr
+        ) {
         if (paragraphs.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text("Opening chapter…", color = theme.mutedInk, style = MaterialTheme.typography.bodyLarge)
@@ -828,7 +919,7 @@ fun ReaderScreen(
                             justify = settings.justifyText,
                             indentFirstLine = !settings.webNovelSpacing,
                             glowEnabled = settings.ttsGlowEnabled,
-                            highlightColorIndex = highlightsByParagraph[idx]?.colorIndex,
+                            highlightColorIndex = if (searchMatchedParagraph == idx) 0 else highlightsByParagraph[idx]?.colorIndex,
                             activeWordStart = if (isSpeakingThis) ttsState.wordStartChar else -1,
                             activeWordEnd = if (isSpeakingThis) ttsState.wordEndChar else -1,
                             translation = readerState.chapterTranslations[readerState.currentChapterIndex to idx] ?: readerState.translationMap[idx],
@@ -868,6 +959,46 @@ fun ReaderScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+        } // end RTL CompositionLocalProvider
+
+        // Floating "Back to Search" pill when Reader was opened from a Search chapter match
+        AnimatedVisibility(
+            visible = !searchBackQuery.isNullOrBlank() && !dimLocked,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 62.dp)
+        ) {
+            Surface(
+                onClick = onBack,
+                shape = CircleShape,
+                color = theme.accent,
+                shadowElevation = 6.dp,
+                modifier = Modifier.testTag("reader_back_to_search_pill")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = "Back to Search",
+                        tint = Color(0xFF1F1400),
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        "Back to Search",
+                        color = Color(0xFF1F1400),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
                 }
             }
         }
@@ -971,6 +1102,7 @@ fun ReaderScreen(
             )
             if (showChrome) {
                 IconButton(onClick = {
+                    if (settings.hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     val sample = paragraphs.getOrNull(ttsState.paragraphIndex).orEmpty().take(90)
                     viewModel.addHighlight(ttsState.paragraphIndex, sample, "", 0, isBookmark = true)
                 }) {
@@ -1037,7 +1169,10 @@ fun ReaderScreen(
                 ttsMenuActive = false
                 ttsMenuCollapsed = false
             },
-            onPlayPause = { viewModel.ttsEngine.togglePlayPause() },
+            onPlayPause = {
+                if (settings.hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                viewModel.ttsEngine.togglePlayPause()
+            },
             onPrev = { viewModel.ttsEngine.skipPrev() },
             onNext = { viewModel.ttsEngine.skipNext() },
             onSpeedChange = { spd -> viewModel.updateSettings { it.copy(ttsSpeed = spd) } },
@@ -1204,7 +1339,13 @@ fun ReaderScreen(
                 ReaderSheet.DISPLAY -> DisplaySettingsSheetContent(
                     settings = settings,
                     onUpdate = viewModel::updateSettings,
-                    onApplyProfile = viewModel::applyReadingProfile
+                    onApplyProfile = viewModel::applyReadingProfile,
+                    readingRulerEnabled = readingRulerEnabled,
+                    onToggleReadingRuler = { readingRulerEnabled = it },
+                    onOpenRsvp = {
+                        activeSheet = ReaderSheet.NONE
+                        showRsvpOverlay = true
+                    }
                 )
                 ReaderSheet.AUDIO -> AudioStudioSheetContent(
                     settings = settings,
@@ -1228,6 +1369,11 @@ fun ReaderScreen(
                     isSummarizing = readerState.isSummarizing,
                     targetLanguage = settings.targetTranslationLang,
                     aiNotice = readerState.translationNotice,
+                    chapters = readerState.chapters,
+                    onJumpToChapter = { idx ->
+                        viewModel.selectChapter(idx)
+                        activeSheet = ReaderSheet.NONE
+                    },
                     onSelectLanguage = { lang -> viewModel.updateSettings { it.copy(targetTranslationLang = lang) } },
                     onSummarize = { viewModel.summarizeCurrentChapter() },
                     onDeleteHighlight = viewModel::deleteHighlight,
@@ -1326,6 +1472,53 @@ fun ReaderScreen(
     zoomedImagePath?.let { path ->
         FullscreenImageDialog(imagePath = path, onDismiss = { zoomedImagePath = null })
     }
+
+    // Translucent draggable Reading Ruler / Focus Line band for ADHD/dyslexia focus
+    if (readingRulerEnabled && !dimLocked) {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val totalHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+            val bandFrac = 0.14f
+            val topFrac = (rulerCenterFraction - bandFrac / 2f).coerceIn(0.05f, 1f - bandFrac - 0.05f)
+            val bottomStartFrac = topFrac + bandFrac
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(topFrac)
+                    .align(Alignment.TopCenter)
+                    .background(Color.Black.copy(alpha = 0.42f))
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight((1f - bottomStartFrac).coerceAtLeast(0f))
+                    .align(Alignment.BottomCenter)
+                    .background(Color.Black.copy(alpha = 0.42f))
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = (maxHeight * topFrac))
+                    .height(maxHeight * bandFrac)
+                    .align(Alignment.TopCenter)
+                    .pointerInput(Unit) {
+                        detectVerticalDragGestures { _, dragAmount ->
+                            rulerCenterFraction = (rulerCenterFraction + dragAmount / totalHeightPx).coerceIn(0.14f, 0.86f)
+                        }
+                    }
+            )
+        }
+    }
+
+    if (showRsvpOverlay) {
+        RsvpSpeedReadOverlay(
+            chapterTitle = chapter?.title.orEmpty(),
+            text = paragraphs.joinToString(" "),
+            wpm = settings.rsvpWpm,
+            theme = theme,
+            onWpmChange = { newWpm -> viewModel.updateSettings { it.copy(rsvpWpm = newWpm) } },
+            onDismiss = { showRsvpOverlay = false }
+        )
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -1357,6 +1550,8 @@ private fun ReaderParagraphBlock(
         return
     }
 
+    val isSystemBox = remember(text) { isSystemBoxParagraph(text) }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1369,26 +1564,55 @@ private fun ReaderParagraphBlock(
                 },
                 onLongClick = onLongPress
             )
-            .padding(vertical = 2.dp)
+            .padding(vertical = if (isSystemBox) 6.dp else 2.dp)
     ) {
-        Text(
-            text = buildStyledParagraph(
-                text = text,
-                theme = theme,
-                bionic = bionic,
-                colorCodeDialogue = colorCodeDialogue,
-                highlightColorIndex = highlightColorIndex,
-                activeWordStart = activeWordStart,
-                activeWordEnd = activeWordEnd,
-                glowEnabled = glowEnabled,
-                indentFirstLine = indentFirstLine
-            ),
-            color = theme.ink,
-            fontFamily = fontFamily,
-            fontSize = fontSizeSp.sp,
-            lineHeight = (fontSizeSp * lineHeightMult).sp,
-            textAlign = if (justify) TextAlign.Justify else TextAlign.Start,
-        )
+        if (isSystemBox) {
+            Surface(
+                color = theme.surface.copy(alpha = 0.92f),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.2.dp, theme.accent.copy(alpha = 0.65f)),
+                tonalElevation = 2.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = buildStyledParagraph(
+                        text = text,
+                        theme = theme,
+                        bionic = bionic,
+                        colorCodeDialogue = false,
+                        highlightColorIndex = highlightColorIndex,
+                        activeWordStart = activeWordStart,
+                        activeWordEnd = activeWordEnd,
+                        glowEnabled = glowEnabled,
+                        indentFirstLine = false
+                    ),
+                    color = theme.ink,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = (fontSizeSp * 0.88f).sp,
+                    lineHeight = (fontSizeSp * lineHeightMult * 0.92f).sp,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                )
+            }
+        } else {
+            Text(
+                text = buildStyledParagraph(
+                    text = text,
+                    theme = theme,
+                    bionic = bionic,
+                    colorCodeDialogue = colorCodeDialogue,
+                    highlightColorIndex = highlightColorIndex,
+                    activeWordStart = activeWordStart,
+                    activeWordEnd = activeWordEnd,
+                    glowEnabled = glowEnabled,
+                    indentFirstLine = indentFirstLine
+                ),
+                color = theme.ink,
+                fontFamily = fontFamily,
+                fontSize = fontSizeSp.sp,
+                lineHeight = (fontSizeSp * lineHeightMult).sp,
+                textAlign = if (justify) TextAlign.Justify else TextAlign.Start,
+            )
+        }
         // Inline Dual-Language Translation displayed right beneath original sentence
         if (!translation.isNullOrBlank()) {
             Surface(
@@ -1413,4 +1637,126 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
     else -> null
+}
+
+@Composable
+private fun RsvpSpeedReadOverlay(
+    chapterTitle: String,
+    text: String,
+    wpm: Int,
+    theme: ReaderThemePreset,
+    onWpmChange: (Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val words = remember(text) {
+        text.split(Regex("\\s+")).map { it.trim() }.filter { it.isNotBlank() }
+    }
+    var wordIndex by remember { mutableIntStateOf(0) }
+    var isPlaying by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isPlaying, wpm, words.size) {
+        if (!isPlaying || words.isEmpty()) return@LaunchedEffect
+        while (isActive && wordIndex < words.lastIndex) {
+            val cur = words[wordIndex]
+            val baseDelay = (60_000L / wpm.coerceIn(120, 900))
+            val pauseMult = if (cur.endsWith(".") || cur.endsWith("!") || cur.endsWith("?")) 1.6f else if (cur.endsWith(",")) 1.25f else 1f
+            delay((baseDelay * pauseMult).toLong())
+            wordIndex++
+        }
+        if (wordIndex >= words.lastIndex) isPlaying = false
+    }
+
+    val currentWord = words.getOrElse(wordIndex) { "Done" }
+    val focalIdx = ((currentWord.length - 1) / 3).coerceIn(0, (currentWord.length - 1).coerceAtLeast(0))
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = theme.surface,
+            border = BorderStroke(1.dp, theme.accent.copy(alpha = 0.5f)),
+            tonalElevation = 6.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Text(
+                    "RSVP Speed Reader",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = theme.accent,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    chapterTitle.ifBlank { "Chapter" },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = theme.mutedInk,
+                    maxLines = 1
+                )
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = theme.background,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(96.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        val annotated = buildAnnotatedString {
+                            if (currentWord.isNotEmpty()) {
+                                append(currentWord.substring(0, focalIdx))
+                                withStyle(SpanStyle(color = theme.accent, fontWeight = FontWeight.Bold)) {
+                                    append(currentWord[focalIdx])
+                                }
+                                if (focalIdx + 1 < currentWord.length) {
+                                    append(currentWord.substring(focalIdx + 1))
+                                }
+                            }
+                        }
+                        Text(
+                            text = annotated,
+                            color = theme.ink,
+                            fontSize = 34.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1
+                        )
+                    }
+                }
+                LinearProgressIndicator(
+                    progress = { if (words.size > 1) wordIndex.toFloat() / words.lastIndex else 0f },
+                    color = theme.accent,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                )
+                Text(
+                    "Word ${wordIndex + 1} / ${words.size.coerceAtLeast(1)} · $wpm WPM",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = theme.mutedInk
+                )
+                Slider(
+                    value = wpm.toFloat(),
+                    onValueChange = { onWpmChange((it.toInt() / 10) * 10) },
+                    valueRange = 150f..700f,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedButton(
+                        onClick = { wordIndex = 0; isPlaying = false },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Reset") }
+                    Button(
+                        onClick = { isPlaying = !isPlaying },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) { Text(if (isPlaying) "Pause" else "Start") }
+                }
+                TextButton(onClick = onDismiss) { Text("Close") }
+            }
+        }
+    }
 }

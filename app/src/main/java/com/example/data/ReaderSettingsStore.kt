@@ -103,6 +103,12 @@ data class ReaderSettings(
     val scrapeMaxDelayMs: Int = 1400,
     val scrapeInBackground: Boolean = true,
     val libraryScanFolders: String = "", // newline-separated SAF tree URIs
+    val recentSearches: String = "", // newline-separated recent search queries
+    val flagSecureEnabled: Boolean = false,
+    val hapticsEnabled: Boolean = true,
+    val rtlReading: Boolean = false,
+    val rsvpWpm: Int = 320,
+    val bookMetaJson: String = "", // lightweight JSON map: bookId -> {status,rating,note}
 )
 
 class ReaderSettingsStore(private val context: Context) {
@@ -163,6 +169,12 @@ class ReaderSettingsStore(private val context: Context) {
         val SCRAPE_MAX_DELAY_MS = intPreferencesKey("scrape_max_delay_ms")
         val SCRAPE_IN_BACKGROUND = booleanPreferencesKey("scrape_in_background")
         val LIBRARY_SCAN_FOLDERS = stringPreferencesKey("library_scan_folders")
+        val RECENT_SEARCHES = stringPreferencesKey("recent_searches")
+        val FLAG_SECURE = booleanPreferencesKey("flag_secure")
+        val HAPTICS_ENABLED = booleanPreferencesKey("haptics_enabled")
+        val RTL_READING = booleanPreferencesKey("rtl_reading")
+        val RSVP_WPM = intPreferencesKey("rsvp_wpm")
+        val BOOK_META_JSON = stringPreferencesKey("book_meta_json")
     }
 
     val settingsFlow: Flow<ReaderSettings> = context.luminaPrefs.data.map { p ->
@@ -200,15 +212,15 @@ class ReaderSettingsStore(private val context: Context) {
             shelfPin = p[Keys.SHELF_PIN] ?: "1234",
             webDavUrl = p[Keys.WEBDAV_URL] ?: "",
             webDavUser = p[Keys.WEBDAV_USER] ?: "",
-            webDavPass = p[Keys.WEBDAV_PASS] ?: "",
+            webDavPass = com.example.ui.security.SecureCredentialStore.decrypt(p[Keys.WEBDAV_PASS] ?: ""),
             browserAdBlock = p[Keys.BROWSER_ADBLOCK] ?: true,
             browserBlockImages = p[Keys.BROWSER_BLOCK_IMG] ?: false,
             browserDesktopUa = p[Keys.BROWSER_DESKTOP_UA] ?: false,
             browserUserscripts = p[Keys.BROWSER_USERSCRIPTS] ?: true,
-            aiProvider = p[Keys.AI_PROVIDER] ?: "openai",
-            aiApiKey = p[Keys.AI_API_KEY] ?: "",
-            aiModel = p[Keys.AI_MODEL] ?: "gpt-4o-mini",
-            aiBaseUrl = p[Keys.AI_BASE_URL] ?: "https://api.openai.com/v1/chat/completions",
+            aiProvider = p[Keys.AI_PROVIDER] ?: "gemini",
+            aiApiKey = com.example.ui.security.SecureCredentialStore.decrypt(p[Keys.AI_API_KEY] ?: ""),
+            aiModel = p[Keys.AI_MODEL] ?: "gemini-2.0-flash",
+            aiBaseUrl = p[Keys.AI_BASE_URL] ?: "",
             appLockEnabled = p[Keys.APP_LOCK_ENABLED] ?: false,
             appLockBiometricsEnabled = p[Keys.APP_LOCK_BIOMETRICS] ?: true,
             appLockPasswordHash = p[Keys.APP_LOCK_HASH] ?: "",
@@ -223,6 +235,12 @@ class ReaderSettingsStore(private val context: Context) {
             scrapeMaxDelayMs = p[Keys.SCRAPE_MAX_DELAY_MS] ?: 1400,
             scrapeInBackground = p[Keys.SCRAPE_IN_BACKGROUND] ?: true,
             libraryScanFolders = p[Keys.LIBRARY_SCAN_FOLDERS] ?: "",
+            recentSearches = p[Keys.RECENT_SEARCHES] ?: "",
+            flagSecureEnabled = p[Keys.FLAG_SECURE] ?: false,
+            hapticsEnabled = p[Keys.HAPTICS_ENABLED] ?: true,
+            rtlReading = p[Keys.RTL_READING] ?: false,
+            rsvpWpm = p[Keys.RSVP_WPM] ?: 320,
+            bookMetaJson = p[Keys.BOOK_META_JSON] ?: "",
         )
     }
 
@@ -262,15 +280,15 @@ class ReaderSettingsStore(private val context: Context) {
                 shelfPin = p[Keys.SHELF_PIN] ?: "1234",
                 webDavUrl = p[Keys.WEBDAV_URL] ?: "",
                 webDavUser = p[Keys.WEBDAV_USER] ?: "",
-                webDavPass = p[Keys.WEBDAV_PASS] ?: "",
+                webDavPass = com.example.ui.security.SecureCredentialStore.decrypt(p[Keys.WEBDAV_PASS] ?: ""),
                 browserAdBlock = p[Keys.BROWSER_ADBLOCK] ?: true,
                 browserBlockImages = p[Keys.BROWSER_BLOCK_IMG] ?: false,
                 browserDesktopUa = p[Keys.BROWSER_DESKTOP_UA] ?: false,
                 browserUserscripts = p[Keys.BROWSER_USERSCRIPTS] ?: true,
-                aiProvider = p[Keys.AI_PROVIDER] ?: "openai",
-                aiApiKey = p[Keys.AI_API_KEY] ?: "",
-                aiModel = p[Keys.AI_MODEL] ?: "gpt-4o-mini",
-                aiBaseUrl = p[Keys.AI_BASE_URL] ?: "https://api.openai.com/v1/chat/completions",
+                aiProvider = p[Keys.AI_PROVIDER] ?: "gemini",
+                aiApiKey = com.example.ui.security.SecureCredentialStore.decrypt(p[Keys.AI_API_KEY] ?: ""),
+                aiModel = p[Keys.AI_MODEL] ?: "gemini-2.0-flash",
+                aiBaseUrl = p[Keys.AI_BASE_URL] ?: "",
                 appLockEnabled = p[Keys.APP_LOCK_ENABLED] ?: false,
                 appLockBiometricsEnabled = p[Keys.APP_LOCK_BIOMETRICS] ?: true,
                 appLockPasswordHash = p[Keys.APP_LOCK_HASH] ?: "",
@@ -285,6 +303,12 @@ class ReaderSettingsStore(private val context: Context) {
                 scrapeMaxDelayMs = p[Keys.SCRAPE_MAX_DELAY_MS] ?: 1400,
                 scrapeInBackground = p[Keys.SCRAPE_IN_BACKGROUND] ?: true,
                 libraryScanFolders = p[Keys.LIBRARY_SCAN_FOLDERS] ?: "",
+                recentSearches = p[Keys.RECENT_SEARCHES] ?: "",
+                flagSecureEnabled = p[Keys.FLAG_SECURE] ?: false,
+                hapticsEnabled = p[Keys.HAPTICS_ENABLED] ?: true,
+                rtlReading = p[Keys.RTL_READING] ?: false,
+                rsvpWpm = p[Keys.RSVP_WPM] ?: 320,
+                bookMetaJson = p[Keys.BOOK_META_JSON] ?: "",
             )
             val next = transform(current)
             p[Keys.APP_APPEARANCE] = next.appAppearance
@@ -320,13 +344,13 @@ class ReaderSettingsStore(private val context: Context) {
             p[Keys.SHELF_PIN] = next.shelfPin
             p[Keys.WEBDAV_URL] = next.webDavUrl
             p[Keys.WEBDAV_USER] = next.webDavUser
-            p[Keys.WEBDAV_PASS] = next.webDavPass
+            p[Keys.WEBDAV_PASS] = com.example.ui.security.SecureCredentialStore.encrypt(next.webDavPass)
             p[Keys.BROWSER_ADBLOCK] = next.browserAdBlock
             p[Keys.BROWSER_BLOCK_IMG] = next.browserBlockImages
             p[Keys.BROWSER_DESKTOP_UA] = next.browserDesktopUa
             p[Keys.BROWSER_USERSCRIPTS] = next.browserUserscripts
             p[Keys.AI_PROVIDER] = next.aiProvider
-            p[Keys.AI_API_KEY] = next.aiApiKey
+            p[Keys.AI_API_KEY] = com.example.ui.security.SecureCredentialStore.encrypt(next.aiApiKey)
             p[Keys.AI_MODEL] = next.aiModel
             p[Keys.AI_BASE_URL] = next.aiBaseUrl
             p[Keys.APP_LOCK_ENABLED] = next.appLockEnabled
@@ -343,6 +367,12 @@ class ReaderSettingsStore(private val context: Context) {
             p[Keys.SCRAPE_MAX_DELAY_MS] = next.scrapeMaxDelayMs.coerceIn(next.scrapeMinDelayMs.coerceIn(0, 5000), 10000)
             p[Keys.SCRAPE_IN_BACKGROUND] = next.scrapeInBackground
             p[Keys.LIBRARY_SCAN_FOLDERS] = next.libraryScanFolders
+            p[Keys.RECENT_SEARCHES] = next.recentSearches
+            p[Keys.FLAG_SECURE] = next.flagSecureEnabled
+            p[Keys.HAPTICS_ENABLED] = next.hapticsEnabled
+            p[Keys.RTL_READING] = next.rtlReading
+            p[Keys.RSVP_WPM] = next.rsvpWpm.coerceIn(120, 900)
+            p[Keys.BOOK_META_JSON] = next.bookMetaJson
         }
     }
 

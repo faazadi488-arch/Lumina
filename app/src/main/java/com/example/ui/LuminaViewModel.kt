@@ -26,8 +26,12 @@ import com.example.data.VocabEntity
 import com.example.engine.AmbientSoundPlayer
 import com.example.engine.AppErrorDiagnostics
 import com.example.engine.AppErrorReport
+import com.example.engine.BookMetaStore
+import com.example.engine.BookUserMeta
 import com.example.engine.DeviceLibraryScanner
 import com.example.engine.EpubEngine
+import com.example.engine.EpubRepairResult
+import com.example.engine.EpubRepairTool
 import com.example.engine.GlowingTtsEngine
 import com.example.engine.PendingScrapeTask
 import com.example.engine.ScrapeForegroundService
@@ -62,6 +66,17 @@ data class ReaderSessionState(
     val isTranslating: Boolean = false,
     val isSummarizing: Boolean = false,
     val showWhereWasI: Boolean = false,
+)
+
+data class SearchJumpTarget(
+    val bookId: Long,
+    val chapterIndex: Int,
+    val query: String,
+)
+
+data class DeletedBookSnapshot(
+    val book: BookEntity,
+    val chapters: List<ChapterEntity>,
 )
 
 class LuminaViewModel(application: Application) : AndroidViewModel(application) {
@@ -126,6 +141,41 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _errorDialog = MutableStateFlow<AppErrorReport?>(null)
     val errorDialog: StateFlow<AppErrorReport?> = _errorDialog.asStateFlow()
+
+    private val _pendingSearchJump = MutableStateFlow<SearchJumpTarget?>(null)
+    val pendingSearchJump: StateFlow<SearchJumpTarget?> = _pendingSearchJump.asStateFlow()
+
+    private val _undoDeleteSnapshot = MutableStateFlow<DeletedBookSnapshot?>(null)
+    val undoDeleteSnapshot: StateFlow<DeletedBookSnapshot?> = _undoDeleteSnapshot.asStateFlow()
+
+    fun queueSearchJump(bookId: Long, chapterIndex: Int, query: String) {
+        _pendingSearchJump.value = SearchJumpTarget(bookId, chapterIndex, query)
+    }
+
+    fun consumeSearchJump(bookId: Long): SearchJumpTarget? {
+        val current = _pendingSearchJump.value
+        return if (current != null && current.bookId == bookId) {
+            _pendingSearchJump.value = null
+            current
+        } else null
+    }
+
+    fun dismissUndoDelete() {
+        _undoDeleteSnapshot.value = null
+    }
+
+    fun undoDeleteBook() {
+        val snapshot = _undoDeleteSnapshot.value ?: return
+        _undoDeleteSnapshot.value = null
+        viewModelScope.launch {
+            repository.saveBookWithChapters(
+                book = snapshot.book.copy(id = 0L),
+                chapters = snapshot.chapters.map { it.copy(id = 0L, bookId = 0L) },
+                skipIfDuplicateHash = false
+            )
+            showToast("Restored \"${snapshot.book.title}\"")
+        }
+    }
 
     private val _isScanningStorage = MutableStateFlow(false)
     val isScanningStorage: StateFlow<Boolean> = _isScanningStorage.asStateFlow()
@@ -408,7 +458,8 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     return@collect
                 }
-                val currentIdx = (_readerState.value.book?.lastChapterIndex ?: 0)
+                val jumpChapter = _pendingSearchJump.value?.takeIf { it.bookId == bookId }?.chapterIndex
+                val currentIdx = (jumpChapter ?: _readerState.value.book?.lastChapterIndex ?: 0)
                     .coerceIn(0, (chapters.size - 1).coerceAtLeast(0))
                 val initialIdx = if (_readerState.value.chapters.isEmpty()) currentIdx else _readerState.value.currentChapterIndex
                 val safeIdx = initialIdx.coerceIn(0, (chapters.size - 1).coerceAtLeast(0))
@@ -558,6 +609,39 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
             ambientPlayer.play(next.ambientSound, next.ambientVolume)
         }
     }
+
+    fun updateBookUserMeta(bookId: Long, meta: BookUserMeta) {
+        viewModelScope.launch {
+            settingsStore.update { s ->
+                s.copy(bookMetaJson = BookMetaStore.update(s.bookMetaJson, bookId, meta))
+            }
+        }
+    }
+
+    suspend fun getHighlightsMarkdown(bookId: Long): String =
+        repository.exportHighlightsMarkdown(bookId)
+
+    suspend fun repairEpubFromUri(context: android.content.Context, uri: Uri): EpubRepairResult =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                val tempIn = java.io.File(context.cacheDir, "repair_in_${System.currentTimeMillis()}.epub")
+                val outDir = java.io.File(context.getExternalFilesDir(null) ?: context.filesDir, "RepairedEPUBs")
+                outDir.mkdirs()
+                val rawName = uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.')
+                    ?.replace(Regex("[^a-zA-Z0-9._-]"), "_")?.take(40).orEmpty()
+                    .ifBlank { "book_${System.currentTimeMillis()}" }
+                val outFile = java.io.File(outDir, "${rawName}_repaired.epub")
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    tempIn.outputStream().use { output -> input.copyTo(output) }
+                } ?: return@withContext EpubRepairResult(success = false, message = "Could not open selected file.")
+                val res = EpubRepairTool.repair(tempIn, outFile)
+                tempIn.delete()
+                res
+            }.getOrElse { e ->
+                AppErrorDiagnostics.log("EpubRepair", "URI repair error: ${e.message}")
+                EpubRepairResult(success = false, message = "Repair failed: ${e.message ?: "Unknown error"}")
+            }
+        }
 
     fun applyReadingProfile(profile: ReadingProfile) {
         viewModelScope.launch {
@@ -754,8 +838,26 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
 
     fun runCrossBookSearch(query: String) {
         viewModelScope.launch {
-            _crossBookResults.value = repository.searchAcrossBooks(query)
+            if (query.isBlank()) {
+                _crossBookResults.value = emptyList()
+            } else {
+                _crossBookResults.value = repository.searchAcrossBooks(query)
+            }
         }
+    }
+
+    fun addRecentSearch(query: String) {
+        val clean = query.trim()
+        if (clean.length < 2) return
+        updateSettings { current ->
+            val updated = (listOf(clean) + current.recentSearches.lines().map { it.trim() }.filter { it.isNotBlank() && !it.equals(clean, true) })
+                .take(10)
+            current.copy(recentSearches = updated.joinToString("\n"))
+        }
+    }
+
+    fun clearRecentSearches() {
+        updateSettings { it.copy(recentSearches = "") }
     }
 
     // --- Import / Convert / Merge / Split ---
@@ -880,8 +982,9 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
 
     fun deleteBook(book: BookEntity) {
         viewModelScope.launch {
+            val savedChapters = runCatching { repository.getChaptersForBook(book.id) }.getOrDefault(emptyList())
             repository.deleteBook(book)
-            showToast("Removed \"${book.title}\"")
+            _undoDeleteSnapshot.value = DeletedBookSnapshot(book, savedChapters)
         }
     }
 

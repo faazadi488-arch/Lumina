@@ -15,4 +15,10 @@
     <string name="tts_jump_back">Back to audio</string>
     <string name="extract_to_epub">Extract to EPUB</string>
     <string name="reader_mode">Reader Mode</string>
+    <string name="shortcut_continue_short">Continue</string>
+    <string name="shortcut_continue_long">Continue Reading</string>
+    <string name="shortcut_search_short">Search</string>
+    <string name="shortcut_search_long">Search Library</string>
+    <string name="shortcut_scraper_short">Scraper</string>
+    <string name="shortcut_scraper_long">Web Novel Scraper</string>
 </resources>

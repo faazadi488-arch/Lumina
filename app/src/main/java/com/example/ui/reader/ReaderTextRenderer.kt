@@ -70,6 +70,27 @@ fun extractImagePath(paragraph: String): String? {
     } else null
 }
 
+private val SYSTEM_BOX_KEYWORDS = Regex(
+    """(?i)\b(system|status|level|lv\.?|hp|mp|exp|xp|skill|quest|reward|alert|notice|notification|warning|title gained|achievement|class:|str:|agi:|int:|vit:|dex:|stats?)\b"""
+)
+
+/**
+ * Detects LitRPG / Progression Fantasy `[System]` stat or notification blocks so they render
+ * inside a distinct crisp HUD-styled card instead of blending into narrative prose.
+ */
+fun isSystemBoxParagraph(paragraph: String): Boolean {
+    val t = paragraph.trim()
+    if (t.length < 8 || t.length > 900) return false
+    val wrappedInBrackets = (t.startsWith("[") && t.endsWith("]")) ||
+        (t.startsWith("【") && t.endsWith("】")) ||
+        (t.startsWith("<") && t.endsWith(">") && SYSTEM_BOX_KEYWORDS.containsMatchIn(t))
+    if (wrappedInBrackets) return true
+    val hasSystemPrefix = t.startsWith("System:", ignoreCase = true) ||
+        t.startsWith("[System", ignoreCase = true) ||
+        t.startsWith("Ding!", ignoreCase = true) && t.contains("[")
+    return hasSystemPrefix && SYSTEM_BOX_KEYWORDS.containsMatchIn(t)
+}
+
 /**
  * Builds styled paragraph AnnotatedString combining:
  * - Bionic Reading Mode (bold word anchors)
