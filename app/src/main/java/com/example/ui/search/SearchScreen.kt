@@ -51,6 +51,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -99,6 +100,22 @@ private enum class SuggestionKind(val label: String, val icon: ImageVector) {
     COLLECTION("Shelf", Icons.Rounded.Folder),
 }
 
+private val EXACT_PHRASE_REGEX = Regex("\"([^\"]+)\"")
+private val SEARCH_WS_REGEX = Regex("\\s+")
+private val WORD_SPLIT_REGEX = Regex("""[\s\-_:,/]+""")
+
+private data class IndexedSearchBook(
+    val book: BookEntity,
+    val titleLower: String,
+    val authorLower: String,
+    val seriesLower: String,
+    val tagsLower: String,
+    val colLower: String,
+    val statusLower: String,
+    val progressPct: Int,
+    val haystack: String,
+)
+
 private data class AutofillSuggestion(
     val display: String,
     val fillQuery: String,
@@ -120,31 +137,79 @@ fun SearchScreen(
 ) {
     var query by remember { mutableStateOf("") }
     var scopeFilter by remember { mutableStateOf(SearchScope.ALL) }
+    var visibleTagLimit by remember { mutableIntStateOf(24) }
+    var visibleAuthorLimit by remember { mutableIntStateOf(12) }
+    var suggestionLimit by remember(query) { mutableIntStateOf(8) }
     val chapterHits by viewModel.crossBookResults.collectAsStateWithLifecycle()
 
     val visibleBooks = remember(books, unlockedHiddenShelf) {
         books.filter { !it.isHidden || unlockedHiddenShelf }
     }
+    val visibleBookIds = remember(visibleBooks) {
+        visibleBooks.mapTo(HashSet(visibleBooks.size * 2)) { it.id }
+    }
     val userMetaMap = remember(settings.bookMetaJson) { BookMetaStore.parse(settings.bookMetaJson) }
+
+    val indexedBooks = remember(visibleBooks, userMetaMap) {
+        visibleBooks.map { book ->
+            val titleLower = book.title.lowercase()
+            val authorLower = book.author.lowercase()
+            val seriesLower = book.seriesName.lowercase()
+            val tagsLower = book.tags.lowercase()
+            val colLower = book.collectionName.lowercase()
+            val meta = userMetaMap[book.id]
+            val statusLower = BookReadingStatus.fromName(meta?.status)?.label?.lowercase() ?: "reading"
+            val progressPct = if (book.totalChapters > 0) {
+                (((book.lastChapterIndex + 0.1f) / book.totalChapters) * 100f).toInt().coerceIn(0, 100)
+            } else 0
+            val noteLower = meta?.note?.lowercase().orEmpty()
+            IndexedSearchBook(
+                book = book,
+                titleLower = titleLower,
+                authorLower = authorLower,
+                seriesLower = seriesLower,
+                tagsLower = tagsLower,
+                colLower = colLower,
+                statusLower = statusLower,
+                progressPct = progressPct,
+                haystack = "$titleLower $authorLower $seriesLower $tagsLower $colLower $noteLower"
+            )
+        }
+    }
 
     val recentQueries = remember(settings.recentSearches) {
         settings.recentSearches.lines().map { it.trim() }.filter { it.isNotBlank() }.take(8)
     }
 
-    // Aggregate tag & author frequencies across the user's library
+    // Aggregate tag, author & series lists in O(n) across the user's library
     val tagCounts = remember(visibleBooks) {
-        val map = linkedMapOf<String, Int>()
+        val map = LinkedHashMap<String, Pair<String, Int>>(visibleBooks.size * 2)
         visibleBooks.forEach { b ->
-            b.tags.split(',').map { it.trim() }.filter { it.length in 2..40 }.forEach { t ->
-                val key = map.keys.firstOrNull { it.equals(t, ignoreCase = true) } ?: t
-                map[key] = (map[key] ?: 0) + 1
+            if (b.tags.isNotBlank()) {
+                b.tags.split(',').forEach { raw ->
+                    val t = raw.trim()
+                    if (t.length in 2..40) {
+                        val key = t.lowercase()
+                        val existing = map[key]
+                        map[key] = if (existing == null) t to 1 else existing.first to (existing.second + 1)
+                    }
+                }
             }
         }
-        map.entries.sortedByDescending { it.value }.map { it.key to it.value }
+        map.values.sortedByDescending { it.second }
+    }
+
+    val uniqueAuthors = remember(visibleBooks) {
+        visibleBooks.asSequence().map { it.author.trim() }.filter { it.isNotBlank() }.distinct().toList()
+    }
+
+    val uniqueSeries = remember(visibleBooks) {
+        visibleBooks.asSequence().map { it.seriesName.trim() }.filter { it.isNotBlank() }.distinct().toList()
     }
 
     val authorCounts = remember(visibleBooks) {
         visibleBooks
+            .asSequence()
             .map { it.author.trim() }
             .filter { it.isNotBlank() && !it.equals("Unknown", true) }
             .groupingBy { it }
@@ -155,14 +220,19 @@ fun SearchScreen(
     }
 
     // Smart predictive autofill guesses strictly from library & stories
-    val suggestions = remember(query, visibleBooks, collections, tagCounts, recentQueries) {
+    val allSuggestions = remember(query, visibleBooks, uniqueAuthors, uniqueSeries, collections, tagCounts, recentQueries) {
         computeAutofillSuggestions(
             rawQuery = query,
             books = visibleBooks,
+            uniqueAuthors = uniqueAuthors,
+            uniqueSeries = uniqueSeries,
             collections = collections,
             tagCounts = tagCounts,
             recentQueries = recentQueries
         )
+    }
+    val suggestions = remember(allSuggestions, suggestionLimit) {
+        allSuggestions.take(suggestionLimit)
     }
 
     // Inline ghost completion text when top guess starts with what the user is typing
@@ -197,14 +267,16 @@ fun SearchScreen(
     }
 
     // Live story results matching the current query + structured/boolean operators + scope
-    val matchingBooks = remember(query, scopeFilter, visibleBooks, userMetaMap) {
+    val matchingBooks = remember(query, scopeFilter, indexedBooks) {
         val raw = query.trim()
         if (raw.isEmpty()) return@remember emptyList()
 
-        // Extract quoted exact phrases first
-        val exactPhrases = Regex("\"([^\"]+)\"").findAll(raw).map { it.groupValues[1].lowercase().trim() }.filter { it.isNotEmpty() }.toList()
-        val remaining = Regex("\"([^\"]+)\"").replace(raw, " ").trim()
-        val tokens = remaining.split(Regex("\\s+")).filter { it.isNotBlank() }
+        // Extract quoted exact phrases first using precompiled regexes
+        val exactPhrases = if (raw.contains('"')) {
+            EXACT_PHRASE_REGEX.findAll(raw).map { it.groupValues[1].lowercase().trim() }.filter { it.isNotEmpty() }.toList()
+        } else emptyList()
+        val remaining = if (exactPhrases.isNotEmpty()) EXACT_PHRASE_REGEX.replace(raw, " ").trim() else raw
+        val tokens = remaining.split(SEARCH_WS_REGEX).filter { it.isNotBlank() }
 
         val excludedTags = mutableListOf<String>()
         val requiredTags = mutableListOf<String>()
@@ -241,57 +313,42 @@ fun SearchScreen(
         }
         val combinedFree = freeTerms.joinToString(" ")
 
-        visibleBooks.mapNotNull { book ->
-            val tagsLower = book.tags.lowercase()
-            val authorLower = book.author.lowercase()
-            val seriesLower = book.seriesName.lowercase()
-            val titleLower = book.title.lowercase()
-            val colLower = book.collectionName.lowercase()
-            val meta = userMetaMap[book.id]
-            val bookStatusLabel = BookReadingStatus.fromName(meta?.status)?.label?.lowercase() ?: "reading"
-            val progressPct = if (book.totalChapters > 0) {
-                (((book.lastChapterIndex + 0.1f) / book.totalChapters) * 100f).toInt().coerceIn(0, 100)
-            } else 0
-
-            if (excludedTags.any { tagsLower.contains(it) }) return@mapNotNull null
-            if (requiredTags.any { !tagsLower.contains(it) }) return@mapNotNull null
-            if (!authorFilter.isNullOrEmpty() && !authorLower.contains(authorFilter)) return@mapNotNull null
-            if (!seriesFilter.isNullOrEmpty() && !seriesLower.contains(seriesFilter)) return@mapNotNull null
-            if (!statusFilter.isNullOrEmpty() && !bookStatusLabel.contains(statusFilter)) return@mapNotNull null
+        indexedBooks.mapNotNull { idx ->
+            val book = idx.book
+            if (excludedTags.any { idx.tagsLower.contains(it) }) return@mapNotNull null
+            if (requiredTags.any { !idx.tagsLower.contains(it) }) return@mapNotNull null
+            if (!authorFilter.isNullOrEmpty() && !idx.authorLower.contains(authorFilter)) return@mapNotNull null
+            if (!seriesFilter.isNullOrEmpty() && !idx.seriesLower.contains(seriesFilter)) return@mapNotNull null
+            if (!statusFilter.isNullOrEmpty() && !idx.statusLower.contains(statusFilter)) return@mapNotNull null
             if (minWords != null && book.wordCount <= minWords) return@mapNotNull null
             if (maxWords != null && book.wordCount >= maxWords) return@mapNotNull null
             if (progressExact != null) {
                 val isUnread = progressExact == 0 && book.lastChapterIndex == 0
-                val isDone = progressExact == 100 && progressPct >= 95
-                if (!isUnread && !isDone && abs(progressPct - progressExact) > 5) return@mapNotNull null
+                val isDone = progressExact == 100 && idx.progressPct >= 95
+                if (!isUnread && !isDone && abs(idx.progressPct - progressExact) > 5) return@mapNotNull null
             }
-            if (progressMin != null && progressPct <= progressMin) return@mapNotNull null
-
-            val haystack = "$titleLower $authorLower $seriesLower $tagsLower $colLower ${meta?.note?.lowercase().orEmpty()}"
-            if (exactPhrases.any { !haystack.contains(it) }) return@mapNotNull null
+            if (progressMin != null && idx.progressPct <= progressMin) return@mapNotNull null
+            if (exactPhrases.any { !idx.haystack.contains(it) }) return@mapNotNull null
 
             val score = if (combinedFree.isEmpty()) {
-                // Pure operator query matched all filters
                 80
             } else {
                 when (scopeFilter) {
-                    SearchScope.TITLES -> scoreField(combinedFree, book.title)
-                    SearchScope.AUTHORS -> scoreField(combinedFree, book.author)
-                    SearchScope.TAGS -> scoreField(combinedFree, book.tags)
+                    SearchScope.TITLES -> scoreFieldLower(combinedFree, idx.titleLower)
+                    SearchScope.AUTHORS -> scoreFieldLower(combinedFree, idx.authorLower)
+                    SearchScope.TAGS -> scoreFieldLower(combinedFree, idx.tagsLower)
                     SearchScope.CHAPTERS -> 0
-                    SearchScope.ALL -> maxOf(
-                        scoreField(combinedFree, book.title) + 20,
-                        scoreField(combinedFree, book.author) + 10,
-                        scoreField(combinedFree, book.seriesName),
-                        scoreField(combinedFree, book.tags),
-                        if (colLower.contains(combinedFree)) 40 else 0
-                    ).let { s ->
-                        if (
-                            haystack.contains(combinedFree) ||
-                            fuzzyMatches(combinedFree, book.title) ||
-                            fuzzyMatches(combinedFree, book.author) ||
-                            fuzzyMatches(combinedFree, book.tags)
-                        ) s.coerceAtLeast(15) else 0
+                    SearchScope.ALL -> {
+                        val direct = maxOf(
+                            scoreFieldLower(combinedFree, idx.titleLower).let { if (it > 0) it + 20 else 0 },
+                            scoreFieldLower(combinedFree, idx.authorLower).let { if (it > 0) it + 10 else 0 },
+                            scoreFieldLower(combinedFree, idx.seriesLower),
+                            scoreFieldLower(combinedFree, idx.tagsLower),
+                            if (idx.colLower.contains(combinedFree)) 40 else 0
+                        )
+                        if (direct > 0) direct
+                        else if (idx.haystack.contains(combinedFree)) 15
+                        else 0
                     }
                 }
             }
@@ -299,12 +356,9 @@ fun SearchScreen(
         }.sortedByDescending { it.second }.map { it.first }
     }
 
-    val filteredChapterHits = remember(chapterHits, visibleBooks, scopeFilter) {
+    val filteredChapterHits = remember(chapterHits, visibleBookIds, scopeFilter) {
         if (scopeFilter != SearchScope.ALL && scopeFilter != SearchScope.CHAPTERS) emptyList()
-        else {
-            val allowedIds = visibleBooks.map { it.id }.toSet()
-            chapterHits.filter { it.first.id in allowedIds }.take(20)
-        }
+        else chapterHits.filter { it.first.id in visibleBookIds }.take(20)
     }
 
     fun commitQuery(text: String) {
@@ -316,7 +370,7 @@ fun SearchScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .background(androidx.compose.ui.graphics.Color.Transparent)
             .statusBarsPadding()
     ) {
         // Header
@@ -496,32 +550,72 @@ fun SearchScreen(
                 // Discovery State: Recent Searches + Top Tags + Top Authors
                 if (recentQueries.isNotEmpty()) {
                     item(key = "sec_recent") {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    "Recent Searches",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                TextButton(onClick = { viewModel.clearRecentSearches() }) {
-                                    Text("Clear")
-                                }
-                            }
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                recentQueries.forEach { rq ->
-                                    FilterChip(
-                                        selected = false,
-                                        onClick = { commitQuery(rq) },
-                                        leadingIcon = { Icon(Icons.Rounded.History, contentDescription = null, modifier = Modifier.size(15.dp)) },
-                                        label = { Text(rq, maxLines = 1) }
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(top = 8.dp, bottom = 4.dp)) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 14.dp, end = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        "Search History (${recentQueries.size})",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.weight(1f)
                                     )
+                                    TextButton(
+                                        onClick = { viewModel.clearRecentSearches() },
+                                        modifier = Modifier.testTag("search_history_clear_all")
+                                    ) {
+                                        Text("Clear All")
+                                    }
+                                }
+                                recentQueries.forEachIndexed { idx, rq ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { commitQuery(rq) }
+                                            .padding(start = 14.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.History,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(Modifier.width(12.dp))
+                                        Text(
+                                            rq,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        IconButton(
+                                            onClick = { viewModel.removeRecentSearch(rq) },
+                                            modifier = Modifier.testTag("search_history_remove_$idx")
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.Close,
+                                                contentDescription = "Remove $rq from search history",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                    if (idx < recentQueries.lastIndex) {
+                                        HorizontalDivider(
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+                                            modifier = Modifier.padding(horizontal = 14.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -530,22 +624,59 @@ fun SearchScreen(
 
                 if (tagCounts.isNotEmpty()) {
                     item(key = "sec_top_tags") {
+                        val shownTags = remember(tagCounts, visibleTagLimit) { tagCounts.take(visibleTagLimit) }
+                        val remainingTags = (tagCounts.size - shownTags.size).coerceAtLeast(0)
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                "Popular Tags & Fandoms",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    "Popular Tags & Fandoms (${shownTags.size}/${tagCounts.size})",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (visibleTagLimit > 24) {
+                                    TextButton(onClick = { visibleTagLimit = 24 }) {
+                                        Text("Show less", maxLines = 1)
+                                    }
+                                }
+                            }
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                tagCounts.take(18).forEach { (tag, count) ->
+                                shownTags.forEach { (tag, count) ->
                                     FilterChip(
                                         selected = false,
                                         onClick = { commitQuery("#$tag") },
                                         label = { Text("#$tag ($count)", style = MaterialTheme.typography.labelSmall, maxLines = 1) }
                                     )
+                                }
+                            }
+                            if (remainingTags > 0) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    TextButton(
+                                        onClick = { visibleTagLimit = (visibleTagLimit + 36).coerceAtMost(tagCounts.size) },
+                                        modifier = Modifier.testTag("search_load_more_tags_button")
+                                    ) {
+                                        Text("Load more (+${remainingTags.coerceAtMost(36)})", maxLines = 1)
+                                    }
+                                    if (remainingTags > 36) {
+                                        TextButton(
+                                            onClick = { visibleTagLimit = tagCounts.size },
+                                            modifier = Modifier.testTag("search_show_all_tags_button")
+                                        ) {
+                                            Text("Show all (${tagCounts.size})", maxLines = 1)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -554,23 +685,47 @@ fun SearchScreen(
 
                 if (authorCounts.isNotEmpty()) {
                     item(key = "sec_top_authors") {
+                        val shownAuthors = remember(authorCounts, visibleAuthorLimit) { authorCounts.take(visibleAuthorLimit) }
+                        val remainingAuthors = (authorCounts.size - shownAuthors.size).coerceAtLeast(0)
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                "Authors in Your Library",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    "Authors in Your Library (${shownAuthors.size}/${authorCounts.size})",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (visibleAuthorLimit > 12) {
+                                    TextButton(onClick = { visibleAuthorLimit = 12 }) {
+                                        Text("Show less", maxLines = 1)
+                                    }
+                                }
+                            }
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                authorCounts.take(12).forEach { (author, count) ->
+                                shownAuthors.forEach { (author, count) ->
                                     FilterChip(
                                         selected = false,
                                         onClick = { commitQuery("author:$author") },
                                         leadingIcon = { Icon(Icons.Rounded.Person, contentDescription = null, modifier = Modifier.size(15.dp)) },
                                         label = { Text("$author ($count)", maxLines = 1) }
                                     )
+                                }
+                            }
+                            if (remainingAuthors > 0) {
+                                TextButton(
+                                    onClick = { visibleAuthorLimit = (visibleAuthorLimit + 20).coerceAtMost(authorCounts.size) },
+                                    modifier = Modifier.testTag("search_load_more_authors_button")
+                                ) {
+                                    Text("Load more (+${remainingAuthors.coerceAtMost(20)})", maxLines = 1)
                                 }
                             }
                         }
@@ -601,6 +756,7 @@ fun SearchScreen(
                 // Live Autofill Predictions Card
                 if (suggestions.isNotEmpty()) {
                     item(key = "sec_suggestions") {
+                        val remainingSuggestions = (allSuggestions.size - suggestions.size).coerceAtLeast(0)
                         Surface(
                             shape = RoundedCornerShape(18.dp),
                             color = MaterialTheme.colorScheme.surface,
@@ -608,13 +764,26 @@ fun SearchScreen(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Column(modifier = Modifier.padding(vertical = 6.dp)) {
-                                Text(
-                                    "Suggested Guesses",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                                )
-                                suggestions.take(6).forEachIndexed { idx, suggestion ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        "Suggested Guesses (${suggestions.size}/${allSuggestions.size})",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(vertical = 4.dp)
+                                    )
+                                    if (suggestionLimit > 8) {
+                                        TextButton(onClick = { suggestionLimit = 8 }) {
+                                            Text("Show fewer")
+                                        }
+                                    }
+                                }
+                                suggestions.forEachIndexed { idx, suggestion ->
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -661,11 +830,21 @@ fun SearchScreen(
                                             )
                                         }
                                     }
-                                    if (idx < min(5, suggestions.lastIndex)) {
+                                    if (idx < suggestions.lastIndex) {
                                         HorizontalDivider(
                                             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
                                             modifier = Modifier.padding(horizontal = 14.dp)
                                         )
+                                    }
+                                }
+                                if (remainingSuggestions > 0) {
+                                    TextButton(
+                                        onClick = { suggestionLimit = (suggestionLimit + 24).coerceAtMost(allSuggestions.size) },
+                                        modifier = Modifier
+                                            .padding(horizontal = 10.dp)
+                                            .testTag("search_load_more_suggestions_button")
+                                    ) {
+                                        Text("Load more (+${remainingSuggestions.coerceAtMost(24)} more)")
                                     }
                                 }
                             }
@@ -899,6 +1078,8 @@ private fun ChapterHitRow(
 private fun computeAutofillSuggestions(
     rawQuery: String,
     books: List<BookEntity>,
+    uniqueAuthors: List<String>,
+    uniqueSeries: List<String>,
     collections: List<CollectionEntity>,
     tagCounts: List<Pair<String, Int>>,
     recentQueries: List<String>,
@@ -917,13 +1098,13 @@ private fun computeAutofillSuggestions(
         .trim()
     if (token.isEmpty()) {
         return when {
-            tagMode -> tagCounts.take(6).map { (tag, count) ->
+            tagMode -> tagCounts.map { (tag, count) ->
                 AutofillSuggestion("#$tag", "#$tag", "$count stor${if (count == 1) "y" else "ies"}", SuggestionKind.TAG, 100)
             }
-            authorMode -> books.map { it.author.trim() }.filter { it.isNotBlank() }.distinct().take(6).map { a ->
+            authorMode -> uniqueAuthors.map { a ->
                 AutofillSuggestion(a, "author:$a", "Author", SuggestionKind.AUTHOR, 100)
             }
-            seriesMode -> books.map { it.seriesName.trim() }.filter { it.isNotBlank() }.distinct().take(6).map { s ->
+            seriesMode -> uniqueSeries.map { s ->
                 AutofillSuggestion(s, "series:$s", "Series", SuggestionKind.SERIES, 100)
             }
             else -> emptyList()
@@ -934,7 +1115,7 @@ private fun computeAutofillSuggestions(
 
     if (!tagMode && !authorMode && !seriesMode) {
         recentQueries.forEach { rq ->
-            val sc = scoreField(token, rq)
+            val sc = scoreFieldLower(token, rq.lowercase())
             if (sc > 0) {
                 candidates.add(AutofillSuggestion(rq, rq, "Recent search", SuggestionKind.HISTORY, sc + 25))
             }
@@ -943,7 +1124,7 @@ private fun computeAutofillSuggestions(
 
     if (!authorMode && !seriesMode && !tagMode) {
         books.forEach { b ->
-            val sc = scoreField(token, b.title)
+            val sc = scoreFieldLower(token, b.title.lowercase())
             if (sc > 0) {
                 candidates.add(
                     AutofillSuggestion(
@@ -960,8 +1141,8 @@ private fun computeAutofillSuggestions(
     }
 
     if (!tagMode && !seriesMode) {
-        books.map { it.author.trim() }.filter { it.isNotBlank() }.distinct().forEach { author ->
-            val sc = scoreField(token, author)
+        uniqueAuthors.forEach { author ->
+            val sc = scoreFieldLower(token, author.lowercase())
             if (sc > 0) {
                 candidates.add(
                     AutofillSuggestion(
@@ -977,8 +1158,8 @@ private fun computeAutofillSuggestions(
     }
 
     if (!tagMode && !authorMode) {
-        books.map { it.seriesName.trim() }.filter { it.isNotBlank() }.distinct().forEach { series ->
-            val sc = scoreField(token, series)
+        uniqueSeries.forEach { series ->
+            val sc = scoreFieldLower(token, series.lowercase())
             if (sc > 0) {
                 candidates.add(
                     AutofillSuggestion(
@@ -995,7 +1176,7 @@ private fun computeAutofillSuggestions(
 
     if (!authorMode && !seriesMode) {
         tagCounts.forEach { (tag, count) ->
-            val sc = scoreField(token, tag)
+            val sc = scoreFieldLower(token, tag.lowercase())
             if (sc > 0) {
                 candidates.add(
                     AutofillSuggestion(
@@ -1012,7 +1193,7 @@ private fun computeAutofillSuggestions(
 
     if (!tagMode && !authorMode && !seriesMode) {
         collections.forEach { col ->
-            val sc = scoreField(token, col.name)
+            val sc = scoreFieldLower(token, col.name.lowercase())
             if (sc > 0) {
                 candidates.add(
                     AutofillSuggestion(
@@ -1030,21 +1211,19 @@ private fun computeAutofillSuggestions(
     return candidates
         .distinctBy { "${it.kind}_${it.display.lowercase()}" }
         .sortedByDescending { it.score }
-        .take(8)
 }
 
-private fun scoreField(queryLower: String, targetRaw: String): Int {
-    val target = targetRaw.lowercase().trim()
+private fun scoreFieldLower(queryLower: String, targetRawLower: String): Int {
+    val target = targetRawLower.trim()
     if (target.isEmpty() || queryLower.isEmpty()) return 0
-    return when {
-        target == queryLower -> 120
-        target.startsWith(queryLower) -> 105
-        target.split(Regex("""[\s\-_:,/]+""")).any { it.startsWith(queryLower) } -> 90
-        target.contains(queryLower) -> 72
-        queryLower.length >= 2 && isSubsequence(queryLower, target) -> 48
-        queryLower.length >= 3 && fuzzyMatches(queryLower, target) -> 42
-        else -> 0
-    }
+    if (target == queryLower) return 120
+    if (target.startsWith(queryLower)) return 105
+    val words = target.split(WORD_SPLIT_REGEX)
+    if (words.any { it.startsWith(queryLower) }) return 90
+    if (target.contains(queryLower)) return 72
+    if (queryLower.length >= 2 && isSubsequence(queryLower, target)) return 48
+    if (queryLower.length >= 3 && fuzzyMatchesWords(queryLower, words)) return 42
+    return 0
 }
 
 private fun isSubsequence(needle: String, haystack: String): Boolean {
@@ -1058,12 +1237,11 @@ private fun isSubsequence(needle: String, haystack: String): Boolean {
     return false
 }
 
-private fun fuzzyMatches(queryLower: String, targetRaw: String): Boolean {
+private fun fuzzyMatchesWords(queryLower: String, words: List<String>): Boolean {
     if (queryLower.length < 3) return false
     val maxDist = if (queryLower.length <= 5) 1 else 2
-    val words = targetRaw.lowercase().split(Regex("""[\s\-_:,/]+""")).filter { it.isNotBlank() }
     return words.any { w ->
-        if (abs(w.length - queryLower.length) > maxDist + 2) false
+        if (w.isEmpty() || abs(w.length - queryLower.length) > maxDist + 2) false
         else {
             val compareLen = min(w.length, queryLower.length + maxDist)
             levenshtein(queryLower, w.take(compareLen)) <= maxDist

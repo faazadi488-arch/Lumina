@@ -36,7 +36,7 @@ abstract class LuminaDatabase : RoomDatabase() {
                     LuminaDatabase::class.java,
                     "lumina_library.db"
                 )
-                    .fallbackToDestructiveMigration(dropAllTables = true)
+                    .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
                     .build()
                     .also { INSTANCE = it }
             }

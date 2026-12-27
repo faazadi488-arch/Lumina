@@ -23,6 +23,9 @@ interface LuminaDao {
     @Query("SELECT * FROM books WHERE contentHash = :hash AND contentHash != '' LIMIT 1")
     suspend fun findBookByHash(hash: String): BookEntity?
 
+    @Query("SELECT * FROM books WHERE LOWER(title) = LOWER(:title) AND LOWER(author) = LOWER(:author) LIMIT 1")
+    suspend fun findBookByTitleAuthor(title: String, author: String): BookEntity?
+
     @Query("SELECT * FROM books")
     suspend fun getAllBooksOnce(): List<BookEntity>
 
@@ -38,6 +41,9 @@ interface LuminaDao {
     @Query("UPDATE books SET lastChapterIndex = :chapterIndex, lastParagraphIndex = :paragraphIndex, lastWordIndex = :wordIndex, lastReadTimestamp = :timestamp WHERE id = :bookId")
     suspend fun updateReadingProgress(bookId: Long, chapterIndex: Int, paragraphIndex: Int, wordIndex: Int, timestamp: Long)
 
+    @Query("UPDATE books SET lastReadTimestamp = 0 WHERE id = :bookId")
+    suspend fun clearRecentRead(bookId: Long)
+
     @Query("UPDATE books SET tags = :tags WHERE id = :bookId")
     suspend fun updateBookTags(bookId: Long, tags: String)
 
@@ -51,7 +57,16 @@ interface LuminaDao {
     @Query("SELECT * FROM chapters WHERE bookId = :bookId AND chapterIndex = :index LIMIT 1")
     suspend fun getChapter(bookId: Long, index: Int): ChapterEntity?
 
-    @Query("SELECT * FROM chapters WHERE content LIKE '%' || :query || '%' OR title LIKE '%' || :query || '%' LIMIT 40")
+    @Query(
+        """
+        SELECT id, bookId, chapterIndex, title, arcLabel,
+               substr(content, MAX(1, CASE WHEN instr(LOWER(content), LOWER(:query)) > 0 THEN instr(LOWER(content), LOWER(:query)) - 70 ELSE 1 END), 240) AS content,
+               sourceUrl, wordCount, summary, isBroken, isDuplicate
+        FROM chapters
+        WHERE content LIKE '%' || :query || '%' OR title LIKE '%' || :query || '%'
+        LIMIT 30
+        """
+    )
     suspend fun searchAcrossChapters(query: String): List<ChapterEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -76,11 +91,17 @@ interface LuminaDao {
     @Query("SELECT * FROM highlights WHERE bookId = :bookId ORDER BY chapterIndex ASC, paragraphIndex ASC")
     suspend fun getHighlightsOnce(bookId: Long): List<HighlightEntity>
 
+    @Query("SELECT * FROM highlights ORDER BY createdAt DESC")
+    suspend fun getAllHighlightsOnce(): List<HighlightEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertHighlight(highlight: HighlightEntity): Long
 
     @Delete
     suspend fun deleteHighlight(highlight: HighlightEntity)
+
+    @Query("DELETE FROM highlights WHERE bookId = :bookId")
+    suspend fun deleteHighlightsForBook(bookId: Long)
 
     // Vocab
     @Query("SELECT * FROM vocab ORDER BY createdAt DESC")
@@ -101,6 +122,12 @@ interface LuminaDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertGlossaryEntry(entry: GlossaryEntryEntity): Long
+
+    @Query("SELECT * FROM glossary WHERE bookId = :bookId ORDER BY term ASC")
+    suspend fun getGlossaryOnce(bookId: Long): List<GlossaryEntryEntity>
+
+    @Query("DELETE FROM glossary WHERE bookId = :bookId")
+    suspend fun deleteGlossaryForBook(bookId: Long)
 
     @Delete
     suspend fun deleteGlossaryEntry(entry: GlossaryEntryEntity)
@@ -127,6 +154,9 @@ interface LuminaDao {
     // Stats
     @Query("SELECT * FROM reading_stats ORDER BY dateKey DESC LIMIT 90")
     fun observeRecentStats(): Flow<List<ReadingStatEntity>>
+
+    @Query("SELECT * FROM reading_stats ORDER BY dateKey DESC")
+    suspend fun getAllStatsOnce(): List<ReadingStatEntity>
 
     @Query("SELECT * FROM reading_stats WHERE dateKey = :dateKey LIMIT 1")
     suspend fun getStatForDate(dateKey: String): ReadingStatEntity?
@@ -173,6 +203,9 @@ interface LuminaDao {
     // Collections
     @Query("SELECT * FROM collections ORDER BY sortOrder ASC, name ASC")
     fun observeCollections(): Flow<List<CollectionEntity>>
+
+    @Query("SELECT * FROM collections ORDER BY sortOrder ASC, name ASC")
+    suspend fun getAllCollectionsOnce(): List<CollectionEntity>
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertCollection(collection: CollectionEntity): Long

@@ -7,10 +7,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.nio.charset.Charset
-import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
 data class ScraperPreview(
@@ -28,11 +26,61 @@ data class ScraperPreview(
 
 object WebNovelScraper {
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
+    private val client get() = SharedHttpClient.instance
+
+    private val H1_TITLE_REGEX = Regex("""<h1[^>]*>([\s\S]*?)</h1>""", RegexOption.IGNORE_CASE)
+    private val HTML_TITLE_REGEX = Regex("""<title[^>]*>([\s\S]*?)</title>""", RegexOption.IGNORE_CASE)
+    private val AUTHOR_CLASS_REGEX = Regex("""class=["'][^"']*author[^"']*["'][^>]*>([\s\S]*?)</""", RegexOption.IGNORE_CASE)
+    private val SEL_ID_REGEX = Regex("""#([a-zA-Z0-9_-]+)""")
+    private val SEL_CLASS_REGEX = Regex("""\.([a-zA-Z0-9_-]+)""")
+    private val SEL_TAG_REGEX = Regex("""^([a-zA-Z0-9]+)(?:[.#\[:]|$)""")
+    private val REL_NEXT_REGEX = Regex("""<a[^>]+rel=["']next["'][^>]+href=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val TEXT_NEXT_REGEX = Regex("""<a[^>]+href=["']([^"']+)["'][^>]*>\s*(?:next(?:\s+chapter)?|→|»)\s*</a>""", RegexOption.IGNORE_CASE)
+
+    private val selectorRegexCache = object : LinkedHashMap<String, Regex>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Regex>?): Boolean = size > 64
+    }
+
+    private fun compiledSelectorRegex(sel: String): Regex {
+        synchronized(selectorRegexCache) {
+            selectorRegexCache[sel]?.let { return it }
+        }
+        val idMatch = SEL_ID_REGEX.find(sel)?.groupValues?.get(1)
+        val clsMatch = SEL_CLASS_REGEX.find(sel)?.groupValues?.get(1)
+        val tagMatch = SEL_TAG_REGEX.find(sel)?.groupValues?.get(1) ?: "[a-zA-Z0-9]+"
+        val compiled = when {
+            idMatch != null -> Regex(
+                """<$tagMatch[^>]*\bid=["']$idMatch["'][^>]*>([\s\S]*?)(?=</(?:div|article|main|section|pre|blockquote)>|\z)""",
+                RegexOption.IGNORE_CASE
+            )
+            clsMatch != null -> Regex(
+                """<$tagMatch[^>]*\bclass=["'][^"']*\b$clsMatch\b[^"']*["'][^>]*>([\s\S]*?)(?=</(?:div|article|main|section|h[1-6]|p|pre|blockquote)>|\z)""",
+                RegexOption.IGNORE_CASE
+            )
+            else -> Regex(
+                """<$tagMatch[^>]*>([\s\S]*?)</$tagMatch>""",
+                RegexOption.IGNORE_CASE
+            )
+        }
+        synchronized(selectorRegexCache) {
+            selectorRegexCache[sel] = compiled
+        }
+        return compiled
+    }
+
+    private fun countWords(text: String): Int {
+        var count = 0
+        var inWord = false
+        for (i in 0 until text.length) {
+            if (text[i].isWhitespace()) {
+                inWord = false
+            } else if (!inWord) {
+                inWord = true
+                count++
+            }
+        }
+        return count
+    }
 
     // Lightweight ad/tracker/popup host blocklist for the internal browser
     val adHostBlocklist = setOf(
@@ -221,23 +269,22 @@ object WebNovelScraper {
             usedMirror = true
             htmlResult = fetchWithBackoff(mirrorUrl, cookies, effectiveUa)
         }
-        if (htmlResult.isFailure) return Result.failure(htmlResult.exceptionOrNull()!!)
+        if (htmlResult.isFailure) return Result.failure(
+            htmlResult.exceptionOrNull() ?: IllegalStateException("Failed to load page")
+        )
 
         val rawHtml = htmlResult.getOrThrow()
         val (sanitized, issues) = EpubEngine.sanitizeHtml(rawHtml)
         val title = extractBySelectorList(sanitized, resolvedProfile?.titleSelector.orEmpty())
-            ?: Regex("""<h1[^>]*>([\s\S]*?)</h1>""", RegexOption.IGNORE_CASE)
-                .find(sanitized)?.groupValues?.get(1)
-            ?: Regex("""<title[^>]*>([\s\S]*?)</title>""", RegexOption.IGNORE_CASE)
-                .find(sanitized)?.groupValues?.get(1)
+            ?: H1_TITLE_REGEX.find(sanitized)?.groupValues?.get(1)
+            ?: HTML_TITLE_REGEX.find(sanitized)?.groupValues?.get(1)
             ?: "Web Novel"
         val cleanTitle = Html.fromHtml(title, Html.FROM_HTML_MODE_LEGACY).toString().trim().take(90)
 
         val author = extractBySelectorList(sanitized, resolvedProfile?.authorSelector.orEmpty())
             ?.let { Html.fromHtml(it, Html.FROM_HTML_MODE_LEGACY).toString().trim() }
             ?.takeIf { it.isNotBlank() && it.length < 60 }
-            ?: Regex("""class=["'][^"']*author[^"']*["'][^>]*>([\s\S]*?)</""", RegexOption.IGNORE_CASE)
-                .find(sanitized)?.groupValues?.get(1)
+            ?: AUTHOR_CLASS_REGEX.find(sanitized)?.groupValues?.get(1)
                 ?.let { Html.fromHtml(it, Html.FROM_HTML_MODE_LEGACY).toString().trim() }
                 ?.takeIf { it.isNotBlank() && it.length < 60 }
             ?: "Web Novel"
@@ -277,26 +324,12 @@ object WebNovelScraper {
      */
     fun extractBySelectorList(html: String, selectorList: String): String? {
         if (selectorList.isBlank()) return null
-        val selectors = selectorList.split(",").map { it.trim() }.filter { it.isNotBlank() }
-        for (sel in selectors) {
-            val idMatch = Regex("""#([a-zA-Z0-9_-]+)""").find(sel)?.groupValues?.get(1)
-            val clsMatch = Regex("""\.([a-zA-Z0-9_-]+)""").find(sel)?.groupValues?.get(1)
-            val tagMatch = Regex("""^([a-zA-Z0-9]+)(?:[.#\[:]|$)""").find(sel)?.groupValues?.get(1) ?: "[a-zA-Z0-9]+"
-            val pattern = when {
-                idMatch != null -> Regex(
-                    """<$tagMatch[^>]*\bid=["']$idMatch["'][^>]*>([\s\S]*?)(?=</(?:div|article|main|section|pre|blockquote)>|\z)""",
-                    RegexOption.IGNORE_CASE
-                )
-                clsMatch != null -> Regex(
-                    """<$tagMatch[^>]*\bclass=["'][^"']*\b$clsMatch\b[^"']*["'][^>]*>([\s\S]*?)(?=</(?:div|article|main|section|h[1-6]|p|pre|blockquote)>|\z)""",
-                    RegexOption.IGNORE_CASE
-                )
-                else -> Regex(
-                    """<$tagMatch[^>]*>([\s\S]*?)</$tagMatch>""",
-                    RegexOption.IGNORE_CASE
-                )
-            }
-            val found = pattern.find(html)?.groupValues?.get(1)?.trim()
+        val boundedHtml = if (html.length > 1_500_000) html.substring(0, 1_500_000) else html
+        val selectors = selectorList.split(',')
+        for (rawSel in selectors) {
+            val sel = rawSel.trim()
+            if (sel.isEmpty()) continue
+            val found = compiledSelectorRegex(sel).find(boundedHtml)?.groupValues?.get(1)?.trim()
             if (!found.isNullOrBlank() && found.length > 8) return found
         }
         return null
@@ -315,7 +348,9 @@ object WebNovelScraper {
     ): Result<List<ChapterEntity>> {
         val totalWanted = (endChapter - startChapter + 1).coerceAtLeast(1)
         val previewRes = previewUrl(startUrl, mirrorUrl, cookies = cookies, userAgent = userAgent)
-        if (previewRes.isFailure) return Result.failure(previewRes.exceptionOrNull()!!)
+        if (previewRes.isFailure) return Result.failure(
+            previewRes.exceptionOrNull() ?: IllegalStateException("Failed to preview novel URL")
+        )
 
         val preview = previewRes.getOrThrow()
         val chapters = mutableListOf<ChapterEntity>()
@@ -348,7 +383,7 @@ object WebNovelScraper {
                     title = extracted.title,
                     content = cleanedContent,
                     sourceUrl = chUrl,
-                    wordCount = cleanedContent.split(Regex("\\s+")).count { it.isNotBlank() },
+                    wordCount = countWords(cleanedContent),
                     isBroken = res.isFailure || cleanedContent.length < 40,
                     isDuplicate = isDup
                 )
@@ -378,7 +413,7 @@ object WebNovelScraper {
                         title = extracted.title,
                         content = cleanedContent,
                         sourceUrl = currentUrl,
-                        wordCount = cleanedContent.split(Regex("\\s+")).count { it.isNotBlank() },
+                        wordCount = countWords(cleanedContent),
                         isBroken = res.isFailure || cleanedContent.length < 40,
                         isDuplicate = isDup
                     )
@@ -460,7 +495,7 @@ object WebNovelScraper {
                         title = extracted.title,
                         content = cleanedContent,
                         sourceUrl = chUrl,
-                        wordCount = cleanedContent.split(Regex("\\s+")).count { it.isNotBlank() },
+                        wordCount = countWords(cleanedContent),
                         isBroken = res.isFailure || cleanedContent.length < 40,
                         isDuplicate = isDup
                     )
@@ -483,7 +518,9 @@ object WebNovelScraper {
             val currentUrl = SiteAdapterEngine.prepareChapterUrl(next, adapter)
             val res = fetchWithBackoff(currentUrl, cookies, effectiveUa)
             if (res.isFailure && count == 0) {
-                return Result.failure(res.exceptionOrNull()!!)
+                return Result.failure(
+                    res.exceptionOrNull() ?: IllegalStateException("Failed to fetch initial chapter")
+                )
             }
             val raw = res.getOrNull().orEmpty()
             val (sanitized, _) = EpubEngine.sanitizeHtml(raw)
@@ -498,7 +535,7 @@ object WebNovelScraper {
                         title = extracted.title,
                         content = cleanedContent,
                         sourceUrl = currentUrl,
-                        wordCount = cleanedContent.split(Regex("\\s+")).count { it.isNotBlank() },
+                        wordCount = countWords(cleanedContent),
                         isBroken = res.isFailure || cleanedContent.length < 40,
                         isDuplicate = isDup
                     )
@@ -518,8 +555,7 @@ object WebNovelScraper {
     }
 
     private fun extractNextLink(baseUrl: String, html: String): String? {
-        val relNext = Regex("""<a[^>]+rel=["']next["'][^>]+href=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(html)
-            ?: Regex("""<a[^>]+href=["']([^"']+)["'][^>]*>\s*(?:next(?:\s+chapter)?|→|»)\s*</a>""", RegexOption.IGNORE_CASE).find(html)
+        val relNext = REL_NEXT_REGEX.find(html) ?: TEXT_NEXT_REGEX.find(html)
         return relNext?.groupValues?.get(1)?.let { resolveUrl(baseUrl, it) }
     }
 

@@ -8,6 +8,8 @@ data class Ao3TagAnalysis(
     val lengthTag: String,
     val fandoms: List<String>,
     val categories: List<String>,
+    val characters: List<String>,
+    val relationships: List<String>,
     val genres: List<String>,
     val tropes: List<String>,
     val warnings: List<String>,
@@ -16,17 +18,89 @@ data class Ao3TagAnalysis(
 )
 
 /**
- * Archive of Our Own (AO3)-inspired offline text analyzer that inspects a newly added
- * book's text (opening, middle, and closing samples) and assigns structured, searchable tags:
+ * Archive of Our Own (AO3)-inspired offline text analyzer that inspects a book's
+ * metadata and text (opening, middle, and closing samples) and assigns structured,
+ * searchable tags:
  *  - Rating (General / Teen / Mature / Explicit)
  *  - Length (Drabble / One-Shot / Short / Longfic / Epic Length)
- *  - Fandom(s) (reuses & expands curated fandom signatures)
+ *  - Fandom(s)
+ *  - Relationships (romantic A/B and platonic A & B, preserved without splitting on '/')
+ *  - Characters (from inline AO3/FFN headers, <dc:subject>, and repeated dialogue/action names)
  *  - Genre & Tone (Angst, Fluff, Hurt/Comfort, Found Family, Action, LitRPG, Cultivation, etc.)
  *  - Additional Tropes (Time Travel, Isekai, System, SI/OC, Slow Burn, Enemies to Lovers, AU, etc.)
  *  - Archive Warnings / Content notes (Graphic Violence, Major Character Death, Dark Themes)
  *  - Inline AO3/FFN header tags if present in the opening chapters
  */
 object Ao3AutoTagger {
+
+    const val MAX_TAG_LENGTH = 72
+    const val MAX_ALL_TAGS = 40
+
+    private val nonRelationshipSlashTags = setOf(
+        "f/m", "m/m", "f/f", "si/oc", "oc/si", "hurt/comfort",
+        "action/adventure", "crafting/alchemy", "zombies/apocalypse",
+        "n/a", "w/o", "s/o", "d/s", "b/d", "sci-fi/fantasy", "boys/girls",
+    )
+
+    private val inlineHeaderBoundary = Regex(
+        """(?=\s*(?:Rating|Archive\s+Warnings?|Warnings?|Category|Categories|Fandoms?|Relationships?|Pairings?|Ships?|Main\s+Characters?|Characters?|Cast|Additional\s+Tags?|Freeform\s+Tags?|Tags|Genres?|Summary|Words|Word\s+Count|Chapters|Published|Updated|Completed|Language|Collections?|Series|Stats|Status|Author|Notes?)\s*:|$)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val RATIO_REGEX = Regex("""^\d+\s*/\s*\d+$""")
+    private val META_SEP_REGEX = Regex("""[,;|]+""")
+    private val WHITESPACE_REGEX = Regex("""\s+""")
+    private val INLINE_PAIR_REGEX = Regex("""\b([A-Z][a-zA-Z.'-]+(?:\s+[A-Z][a-zA-Z.'-]+)?)\s*(?:/|&)\s*([A-Z][a-zA-Z.'-]+(?:\s+[A-Z][a-zA-Z.'-]+)?)\b""")
+    private val HE_PRONOUN_REGEX = Regex("""\b(he|him|his)\b""")
+    private val SHE_PRONOUN_REGEX = Regex("""\b(she|her|hers)\b""")
+    private val REL_SPLIT_REGEX = Regex("""\s*(?:/|&)\s*""")
+    private val PAREN_SUFFIX_REGEX = Regex("""\s*\([^)]*\)$""")
+
+    private val commonNonNames = setOf(
+        "The", "And", "But", "For", "Nor", "Yet", "Not", "She", "Her", "Hers",
+        "Him", "His", "They", "Them", "Their", "You", "Your", "Our", "Was", "Were",
+        "Are", "Had", "Has", "Have", "Will", "Would", "Could", "Should", "May", "Might",
+        "Must", "Did", "Does", "Just", "Only", "Even", "Still", "Also", "Then", "Than",
+        "When", "Where", "What", "Which", "Who", "Whom", "Whose", "Why", "How", "This",
+        "That", "These", "Those", "Here", "There", "Now", "Yes", "No", "Well", "Oh",
+        "Ah", "Hey", "Wait", "Stop", "Come", "Look", "Good", "Great", "Fine", "Okay",
+        "Sure", "Yeah", "Nope", "True", "False", "One", "Two", "Three", "Four", "Five",
+        "First", "Second", "Third", "Last", "Next", "Other", "Another", "Some", "Many",
+        "More", "Most", "All", "Both", "Each", "Every", "Someone", "Anyone", "Everyone",
+        "Nobody", "Nothing", "Something", "Anything", "Everything", "Chapter", "Prologue",
+        "Epilogue", "Part", "Book", "Volume", "Story", "Title", "Author", "Summary",
+        "Rating", "Fandom", "Relationship", "Relationships", "Character", "Characters",
+        "Tags", "Warnings", "Warning", "Category", "Genre", "Words", "System", "Status",
+        "Skill", "Level", "Quest", "Master", "Lord", "Lady", "King", "Queen", "Prince",
+        "Princess", "Duke", "Sir", "Madam", "Miss", "Captain", "General", "Commander",
+        "Professor", "Doctor", "Elder", "Grandpa", "Grandma", "Mother", "Father", "Brother",
+        "Sister", "Uncle", "Aunt", "Mom", "Dad", "Monday", "Tuesday", "Wednesday",
+        "Thursday", "Friday", "Saturday", "Sunday", "January", "February", "March",
+        "April", "June", "July", "August", "September", "October", "November", "December",
+        "God", "Gods", "Devil", "Demon", "Dragon", "English", "Japanese", "Korean",
+        "Chinese", "American", "British", "French", "German", "Spanish", "Magic", "Mana",
+        "Shadow", "Dark", "Light", "Fire", "Water", "Earth", "Wind", "Heaven", "Hell",
+        "World", "City", "Town", "School", "Academy", "Guild", "House", "Castle", "Tower",
+        "Forest", "Mountain", "River", "Ocean", "Sea", "North", "South", "East", "West",
+        "New", "Old", "Big", "Small", "Long", "Short", "High", "Low", "Red", "Blue",
+        "Green", "Black", "White", "Gold", "Silver", "Gray", "Grey", "Because", "Though",
+        "Although", "While", "Before", "After", "Until", "Since", "Without", "Within",
+        "Through", "During", "Against", "Between", "Among", "Maybe", "Perhaps", "Suddenly",
+        "Slowly", "Quickly", "Quietly", "Softly", "Finally", "Already", "Again", "Never",
+        "Always", "Sometimes", "Often", "Very", "Really", "Actually", "Literally", "Seriously",
+        "Unfortunately", "Fortunately", "Meanwhile", "However", "Instead", "Otherwise",
+        "Anyway", "Besides", "Instead", "Someone", "Voice", "Man", "Woman", "Boy", "Girl",
+        "Child", "Guy", "Kid", "Friend", "Enemy", "Stranger", "Guard", "Soldier", "Knight",
+    )
+
+    private val characterActionVerbs =
+        "said|asked|replied|whispered|muttered|shouted|yelled|sighed|smiled|grinned|frowned|nodded|laughed|chuckled|thought|stared|looked|turned|walked|ran|stood|sat|grabbed|held|told|knew|felt|saw|heard|called|watched|answered|snorted|blinked|shrugged|leaned|stepped|glanced|added|continued|exclaimed|groaned|scoffed|demanded|protested|insisted|interrupted|breathed|gasped|cried|sobbed"
+
+    private val NAME_BEFORE_VERB_REGEX = Regex("""\b([A-Z][a-z]{2,18}(?:\s+[A-Z][a-z]{2,18})?)\s+(?:$characterActionVerbs)\b""")
+    private val VERB_BEFORE_NAME_REGEX = Regex("""\b(?:said|asked|replied|whispered|muttered|shouted|called|answered)\s+([A-Z][a-z]{2,18}(?:\s+[A-Z][a-z]{2,18})?)\b""")
+    private val HEADER_REGEX = Regex(
+        """\b(Relationships?|Pairings?|Ships?|Main\s+Characters?|Characters?|Cast|Fandoms?|Additional\s+Tags?|Freeform\s+Tags?|Tags|Genres?|Archive\s+Warnings?|Warnings?|Rating|Category|Categories)\s*:\s*([^\n\r]{1,600})""",
+        RegexOption.IGNORE_CASE
+    )
 
     private val genreRules: List<Pair<String, List<String>>> = listOf(
         "Action/Adventure" to listOf("sword", "battle", "combat", "attacked", "fought", "explosion", "warrior", "ambush", "sprint", "quest", "expedition"),
@@ -137,8 +211,85 @@ object Ao3AutoTagger {
         "Stranger Things" to listOf("stranger things", "hawkins", "upside down", "demogorgon"),
     )
 
+    private class CompiledFandomMatcher(
+        val fandom: String,
+        val shortRegexes: List<Regex>,
+        val longKeywords: List<String>,
+    )
+
+    private val compiledFandomMatchers: List<CompiledFandomMatcher> by lazy {
+        fandomSignatures.map { (fandom, kws) ->
+            val short = mutableListOf<Regex>()
+            val long = mutableListOf<String>()
+            for (kw in kws) {
+                if (kw.length <= 4) {
+                    short.add(Regex("""\b${Regex.escape(kw)}\b"""))
+                } else {
+                    long.add(kw)
+                }
+            }
+            CompiledFandomMatcher(fandom, short, long)
+        }
+    }
+
+    /**
+     * Returns true if a tag represents a character relationship (romantic `A/B` or platonic `A & B`),
+     * excluding broad category or trope slash labels like `F/M` or `Hurt/Comfort`.
+     */
+    fun isRelationshipTag(rawTag: String): Boolean {
+        val tag = rawTag.trim()
+        if (tag.length < 5) return false
+        val lower = tag.lowercase()
+        if (lower in nonRelationshipSlashTags) return false
+        // Exclude simple numeric ratios like "1/2" or "12/24" or URLs
+        if (lower.contains("http") || RATIO_REGEX.matches(lower)) return false
+
+        val hasSlashShip = tag.contains("/") && tag.split("/").let { parts ->
+            parts.size in 2..4 && parts.all { p ->
+                val t = p.trim()
+                t.length >= 2 && t.any { it.isLetter() }
+            }
+        }
+        val hasPlatonicShip = tag.contains(" & ") && tag.split(" & ").let { parts ->
+            parts.size in 2..4 && parts.all { p ->
+                val t = p.trim()
+                t.length >= 2 && t.any { it.isLetter() }
+            }
+        }
+        if (hasSlashShip) {
+            val parts = tag.split("/").map { it.trim() }
+            // Filter out generic genre/trope slash phrases unless capitalized like names
+            val bothHaveUpper = parts.all { it.firstOrNull()?.isUpperCase() == true }
+            if (bothHaveUpper && parts.none { it.equals("au", true) || it.equals("oc", true) && parts.size == 2 && lower == "si/oc" }) {
+                return true
+            }
+        }
+        return hasPlatonicShip
+    }
+
+    /**
+     * Splits a metadata tag value on commas/semicolons/pipes while preserving `/` inside
+     * AO3 relationship tags (e.g. `Harry Potter/Hermione Granger`) and `&` inside platonic tags.
+     */
+    fun splitMetadataValues(raw: String, maxLen: Int = MAX_TAG_LENGTH): List<String> {
+        if (raw.isBlank()) return emptyList()
+        return raw.split(META_SEP_REGEX)
+            .map { cleanMetadataTag(it, maxLen) }
+            .filter { it.isNotBlank() }
+    }
+
+    fun cleanMetadataTag(raw: String, maxLen: Int = MAX_TAG_LENGTH): String {
+        val cleaned = raw
+            .replace(WHITESPACE_REGEX, " ")
+            .trim()
+            .trim('.', ':', '-', '"', '\'')
+        if (cleaned.length < 2) return ""
+        if (cleaned.equals("none", true) || cleaned.equals("n/a", true) || cleaned.equals("unknown", true)) return ""
+        if (cleaned.contains("http", ignoreCase = true)) return ""
+        return if (cleaned.length <= maxLen) cleaned else cleaned.take(maxLen).trimEnd()
+    }
+
     fun analyzeAndTag(book: BookEntity, chapters: List<ChapterEntity>): Ao3TagAnalysis {
-        // Sample opening, middle, and ending text so tagging reflects the entire work
         val sampleBuilder = StringBuilder()
         sampleBuilder.append(book.title).append(' ')
         sampleBuilder.append(book.author).append(' ')
@@ -152,42 +303,103 @@ object Ao3AutoTagger {
             if (chapters.size > 2) indicesToSample.add(chapters.size / 2)
             if (chapters.size > 3) indicesToSample.add(chapters.lastIndex)
         }
+        val bodySampleBuilder = StringBuilder()
         indicesToSample.forEach { idx ->
-            sampleBuilder.append(' ').append(chapters[idx].title).append(' ')
-            sampleBuilder.append(chapters[idx].content.take(6500))
+            val ch = chapters[idx]
+            sampleBuilder.append(' ').append(ch.title).append(' ')
+            val slice = ch.content.take(8000)
+            sampleBuilder.append(slice)
+            bodySampleBuilder.append(' ').append(slice)
         }
 
         val combined = sampleBuilder.toString()
         val lower = combined.lowercase()
+        val bodySample = bodySampleBuilder.toString()
         val totalWords = chapters.sumOf { it.wordCount }.takeIf { it > 0 } ?: book.wordCount
 
-        // 1. Inline AO3 / FFN header tags inside the first chapter
+        // 1. Inline AO3 / FFN header tags inside metadata/description and opening chapters
         val inlineTags = linkedSetOf<String>()
-        if (chapters.isNotEmpty()) {
-            val head = chapters.first().content.take(4000)
-            val labels = listOf("Fandom", "Fandoms", "Additional Tags", "Freeform Tags", "Tags", "Relationship", "Relationships", "Characters", "Genre", "Genres", "Warning", "Warnings", "Rating", "Category")
-            labels.forEach { lbl ->
-                val regex = Regex("""\b$lbl\s*:\s*([^\n\r]+)""", RegexOption.IGNORE_CASE)
-                regex.findAll(head).forEach { m ->
-                    m.groupValues[1].split(Regex("""[,;|/]+""")).forEach { raw ->
-                        val cleaned = raw.trim().take(34)
-                        if (cleaned.length in 2..34 && !cleaned.equals("none", true) && !cleaned.equals("n/a", true)) {
-                            inlineTags.add(cleaned)
+        val relationships = linkedSetOf<String>()
+        val characters = linkedSetOf<String>()
+
+        // Existing saved tags may already contain relationships or characters
+        splitMetadataValues(book.tags).forEach { tag ->
+            if (isRelationshipTag(tag)) {
+                addIfMissing(relationships, tag)
+            }
+        }
+
+        val headerSources = buildList {
+            if (book.description.isNotBlank()) add(book.description)
+            if (chapters.isNotEmpty()) add(chapters.first().content.take(6000))
+            if (chapters.size > 1) add(chapters[1].content.take(2500))
+        }
+
+        headerSources.forEach { source ->
+            HEADER_REGEX.findAll(source).forEach { m ->
+                val rawLabel = m.groupValues[1].lowercase().replace(WHITESPACE_REGEX, " ")
+                // Trim at the next metadata label if newlines were collapsed
+                val valueSlice = m.groupValues[2].split(inlineHeaderBoundary, limit = 2).firstOrNull().orEmpty()
+                val items = splitMetadataValues(valueSlice).take(20)
+                when {
+                    rawLabel.startsWith("relationship") || rawLabel.startsWith("pairing") || rawLabel.startsWith("ship") -> {
+                        items.forEach { item ->
+                            addIfMissing(relationships, item)
+                            addIfMissing(inlineTags, item)
+                            // Also extract individual character names from A/B or A & B ships
+                            extractNamesFromRelationship(item).forEach { charName ->
+                                addIfMissing(characters, charName)
+                            }
+                        }
+                    }
+                    rawLabel.startsWith("character") || rawLabel.startsWith("main character") || rawLabel == "cast" -> {
+                        items.forEach { item ->
+                            addIfMissing(characters, item)
+                            addIfMissing(inlineTags, item)
+                        }
+                    }
+                    else -> {
+                        items.forEach { item ->
+                            if (isRelationshipTag(item)) addIfMissing(relationships, item)
+                            addIfMissing(inlineTags, item)
                         }
                     }
                 }
             }
         }
 
+        // Also detect explicit relationship tags formatted as "Name A/Name B" or "Name A & Name B" in description
+        if (book.description.isNotBlank()) {
+            INLINE_PAIR_REGEX.findAll(book.description).forEach { m ->
+                val left = m.groupValues[1].trim()
+                val right = m.groupValues[2].trim()
+                if (left.split(' ').first() !in commonNonNames && right.split(' ').first() !in commonNonNames) {
+                    val sep = if (m.value.contains('&')) " & " else "/"
+                    val pair = "$left$sep$right"
+                    if (isRelationshipTag(pair)) {
+                        addIfMissing(relationships, pair)
+                        addIfMissing(characters, left)
+                        addIfMissing(characters, right)
+                    }
+                }
+            }
+        }
+
+        // Fallback/supplement: detect prominent character names from dialogue & action verbs in story text
+        if (characters.size < 6 && bodySample.isNotBlank()) {
+            detectProminentCharacters(bodySample, maxCount = 8 - characters.size).forEach { name ->
+                addIfMissing(characters, name)
+            }
+        }
+
         // 2. Detect Fandom(s)
         val fandoms = mutableListOf<String>()
-        for ((fandom, kws) in fandomSignatures) {
-            val hits = kws.count { kw ->
-                if (kw.length <= 4) Regex("""\b${Regex.escape(kw)}\b""").containsMatchIn(lower)
-                else lower.contains(kw)
-            }
-            if (hits >= 2 || (hits == 1 && kws.any { it.length > 7 && lower.contains(it) })) {
-                fandoms.add(fandom)
+        for (matcher in compiledFandomMatchers) {
+            val shortHits = matcher.shortRegexes.count { it.containsMatchIn(lower) }
+            val longHits = matcher.longKeywords.count { lower.contains(it) }
+            val hits = shortHits + longHits
+            if (hits >= 2 || (hits == 1 && matcher.longKeywords.any { it.length > 7 && lower.contains(it) })) {
+                fandoms.add(matcher.fandom)
                 if (fandoms.size >= 3) break
             }
         }
@@ -215,9 +427,9 @@ object Ao3AutoTagger {
         // 5. Relationship Category (Gen vs Romance cues)
         val categories = mutableListOf<String>()
         val romanceSignal = listOf("kissed", "in love", "boyfriend", "girlfriend", "husband", "wife", "confessed", "blushed").count { lower.contains(it) }
-        if (romanceSignal >= 2) {
-            val hasHe = Regex("""\b(he|him|his)\b""").findAll(lower).count()
-            val hasShe = Regex("""\b(she|her|hers)\b""").findAll(lower).count()
+        if (romanceSignal >= 2 || relationships.any { it.contains('/') }) {
+            val hasHe = HE_PRONOUN_REGEX.findAll(lower).count()
+            val hasShe = SHE_PRONOUN_REGEX.findAll(lower).count()
             if (hasHe > 8 && hasShe > 8) categories.add("F/M")
             else if (hasHe > hasShe * 3 && hasHe > 12) categories.add("M/M")
             else if (hasShe > hasHe * 3 && hasShe > 12) categories.add("F/F")
@@ -235,11 +447,12 @@ object Ao3AutoTagger {
         // 8. Content Warnings
         val warnings = scoreRules(lower, warningKeywords, minHits = 2, maxResults = 2)
 
-        // Assemble final deduplicated AO3-style tag list
+        // Assemble final deduplicated AO3-style tag list, preserving existing tags, relationships & characters
         val finalTags = linkedSetOf<String>()
-        // Keep existing user tags first
-        book.tags.split(',').map { it.trim() }.filter { it.isNotBlank() }.forEach { finalTags.add(it) }
-        inlineTags.take(6).forEach { addIfMissing(finalTags, it) }
+        splitMetadataValues(book.tags).forEach { addIfMissing(finalTags, it) }
+        inlineTags.forEach { addIfMissing(finalTags, it) }
+        relationships.forEach { addIfMissing(finalTags, it) }
+        characters.forEach { addIfMissing(finalTags, it) }
         fandoms.forEach { addIfMissing(finalTags, it) }
         addIfMissing(finalTags, rating)
         if (lengthTag.isNotBlank()) addIfMissing(finalTags, lengthTag)
@@ -253,12 +466,47 @@ object Ao3AutoTagger {
             lengthTag = lengthTag,
             fandoms = fandoms,
             categories = categories,
+            characters = characters.toList(),
+            relationships = relationships.toList(),
             genres = genres,
             tropes = tropes,
             warnings = warnings,
             inlineMetadataTags = inlineTags.toList(),
-            allTags = finalTags.toList().take(18)
+            allTags = finalTags.toList().take(MAX_ALL_TAGS)
         )
+    }
+
+    fun extractNamesFromRelationship(relationshipTag: String): List<String> {
+        val parts = relationshipTag.split(REL_SPLIT_REGEX)
+        return parts.mapNotNull { raw ->
+            val clean = raw.replace(PAREN_SUFFIX_REGEX, "").trim()
+            if (clean.length in 2..40 && clean.any { it.isLetter() } && !clean.equals("reader", true) && !clean.equals("oc", true)) {
+                clean
+            } else null
+        }
+    }
+
+    private fun detectProminentCharacters(sampleText: String, maxCount: Int): List<String> {
+        if (maxCount <= 0) return emptyList()
+        val counts = linkedMapOf<String, Int>()
+
+        fun record(raw: String) {
+            val cleaned = raw.trim()
+            val tokens = cleaned.split(' ')
+            if (tokens.any { it in commonNonNames }) return
+            if (cleaned.length < 3) return
+            counts[cleaned] = (counts[cleaned] ?: 0) + 1
+        }
+
+        NAME_BEFORE_VERB_REGEX.findAll(sampleText).forEach { record(it.groupValues[1]) }
+        VERB_BEFORE_NAME_REGEX.findAll(sampleText).forEach { record(it.groupValues[1]) }
+
+        // Require at least 2 dialogue/action mentions to avoid one-off capitalized noise
+        return counts.entries
+            .filter { it.value >= 2 }
+            .sortedByDescending { it.value }
+            .map { it.key }
+            .take(maxCount)
     }
 
     private fun scoreRules(

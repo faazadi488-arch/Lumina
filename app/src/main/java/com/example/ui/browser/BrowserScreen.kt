@@ -142,10 +142,49 @@ fun BrowserScreen(
         if (currentUrl.isBlank()) null else SiteProfileCatalog.findBestProfile(currentUrl, siteProfiles)
     }
 
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+
+    // Pause JS timers/WebView when hidden and release native WebView resources on exit
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner, webViewRef) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            val wv = webViewRef ?: return@LifecycleEventObserver
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> {
+                    wv.onPause()
+                    wv.pauseTimers()
+                }
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> {
+                    wv.onResume()
+                    wv.resumeTimers()
+                }
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            mainHandler.removeCallbacksAndMessages(null)
+            webViewRef?.let { wv ->
+                runCatching {
+                    wv.stopLoading()
+                    wv.removeJavascriptInterface("LuminaBridge")
+                    wv.onPause()
+                    wv.clearHistory()
+                    wv.destroy()
+                }
+            }
+        }
+    }
+
     fun navigateTo(raw: String) {
         val trimmed = raw.trim()
         if (trimmed.isBlank()) return
-        val full = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) trimmed else "https://$trimmed"
+        val lower = trimmed.lowercase()
+        if (lower.startsWith("javascript:") || lower.startsWith("file:") || lower.startsWith("content:") || lower.startsWith("data:")) {
+            viewModel.showToast("Blocked unsupported link scheme")
+            return
+        }
+        val full = if (lower.startsWith("http://") || lower.startsWith("https://")) trimmed else "https://$trimmed"
         currentUrl = full
         urlInput = full
         scanResult = null
@@ -163,7 +202,7 @@ fun BrowserScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .background(androidx.compose.ui.graphics.Color.Transparent)
             .statusBarsPadding()
     ) {
         // Minimalist URL Bar
@@ -526,6 +565,11 @@ fun BrowserScreen(
                             this.settings.let { ws ->
                                 ws.javaScriptEnabled = true
                                 ws.domStorageEnabled = true
+                                ws.allowFileAccess = false
+                                ws.allowContentAccess = false
+                                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                                    ws.safeBrowsingEnabled = true
+                                }
                                 ws.loadsImagesAutomatically = !settings.browserBlockImages
                                 ws.setSupportMultipleWindows(false)
                                 ws.javaScriptCanOpenWindowsAutomatically = false
@@ -558,6 +602,17 @@ fun BrowserScreen(
                                 }
                             }
                             webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                ): Boolean {
+                                    val scheme = request?.url?.scheme?.lowercase().orEmpty()
+                                    if (scheme != "http" && scheme != "https") {
+                                        return true
+                                    }
+                                    return false
+                                }
+
                                 override fun shouldInterceptRequest(
                                     view: WebView?,
                                     request: WebResourceRequest?,
@@ -816,21 +871,22 @@ fun BrowserScreen(
     }
 
     // Automatic Chapter Review & Compile EPUB Sheet
-    if (showAutoScrapeSheet && scanResult != null) {
+    val activeScan = scanResult
+    if (showAutoScrapeSheet && activeScan != null) {
         ModalBottomSheet(
             onDismissRequest = { showAutoScrapeSheet = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = MaterialTheme.colorScheme.surface
         ) {
             AutoScrapeSheetContent(
-                scan = scanResult!!,
+                scan = activeScan,
                 isBusy = isScraperBusy,
                 progressText = scraperProgressText,
                 settings = settings,
                 onUpdateSettings = viewModel::updateSettings,
                 onStartCompile = { title, author, selectedLinks, tocUrl, firstChapterUrl ->
                     viewModel.autoScrapeFromBrowser(
-                        sourceUrl = scanResult!!.pageUrl,
+                        sourceUrl = activeScan.pageUrl,
                         title = title,
                         author = author,
                         chapterLinks = selectedLinks,
@@ -844,7 +900,7 @@ fun BrowserScreen(
                 },
                 onAddToQueue = { title, author, selectedLinks, tocUrl, firstChapterUrl ->
                     viewModel.addBrowserNovelToBatchQueue(
-                        sourceUrl = scanResult!!.pageUrl,
+                        sourceUrl = activeScan.pageUrl,
                         title = title,
                         author = author,
                         chapterLinks = selectedLinks,

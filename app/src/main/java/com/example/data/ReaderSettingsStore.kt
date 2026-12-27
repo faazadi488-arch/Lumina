@@ -109,6 +109,7 @@ data class ReaderSettings(
     val rtlReading: Boolean = false,
     val rsvpWpm: Int = 320,
     val bookMetaJson: String = "", // lightweight JSON map: bookId -> {status,rating,note}
+    val resourceMode: String = "auto", // "auto", "eco", "boost"
 )
 
 class ReaderSettingsStore(private val context: Context) {
@@ -175,10 +176,13 @@ class ReaderSettingsStore(private val context: Context) {
         val RTL_READING = booleanPreferencesKey("rtl_reading")
         val RSVP_WPM = intPreferencesKey("rsvp_wpm")
         val BOOK_META_JSON = stringPreferencesKey("book_meta_json")
+        val RESOURCE_MODE = stringPreferencesKey("resource_mode")
     }
 
     val settingsFlow: Flow<ReaderSettings> = context.luminaPrefs.data.map { p ->
-        ReaderSettings(
+            val rawWebDavPass = p[Keys.WEBDAV_PASS].orEmpty()
+            val rawAiApiKey = p[Keys.AI_API_KEY].orEmpty()
+            ReaderSettings(
             appAppearance = p[Keys.APP_APPEARANCE] ?: "dark",
             themeId = p[Keys.THEME_ID] ?: "obsidian",
             fontId = p[Keys.FONT_ID] ?: "literata",
@@ -212,13 +216,13 @@ class ReaderSettingsStore(private val context: Context) {
             shelfPin = p[Keys.SHELF_PIN] ?: "1234",
             webDavUrl = p[Keys.WEBDAV_URL] ?: "",
             webDavUser = p[Keys.WEBDAV_USER] ?: "",
-            webDavPass = com.example.ui.security.SecureCredentialStore.decrypt(p[Keys.WEBDAV_PASS] ?: ""),
+            webDavPass = if (rawWebDavPass.isEmpty()) "" else com.example.ui.security.SecureCredentialStore.decrypt(rawWebDavPass),
             browserAdBlock = p[Keys.BROWSER_ADBLOCK] ?: true,
             browserBlockImages = p[Keys.BROWSER_BLOCK_IMG] ?: false,
             browserDesktopUa = p[Keys.BROWSER_DESKTOP_UA] ?: false,
             browserUserscripts = p[Keys.BROWSER_USERSCRIPTS] ?: true,
             aiProvider = p[Keys.AI_PROVIDER] ?: "gemini",
-            aiApiKey = com.example.ui.security.SecureCredentialStore.decrypt(p[Keys.AI_API_KEY] ?: ""),
+            aiApiKey = if (rawAiApiKey.isEmpty()) "" else com.example.ui.security.SecureCredentialStore.decrypt(rawAiApiKey),
             aiModel = p[Keys.AI_MODEL] ?: "gemini-2.0-flash",
             aiBaseUrl = p[Keys.AI_BASE_URL] ?: "",
             appLockEnabled = p[Keys.APP_LOCK_ENABLED] ?: false,
@@ -241,11 +245,16 @@ class ReaderSettingsStore(private val context: Context) {
             rtlReading = p[Keys.RTL_READING] ?: false,
             rsvpWpm = p[Keys.RSVP_WPM] ?: 320,
             bookMetaJson = p[Keys.BOOK_META_JSON] ?: "",
+            resourceMode = p[Keys.RESOURCE_MODE] ?: "auto",
         )
     }
 
     suspend fun update(transform: (ReaderSettings) -> ReaderSettings) {
         context.luminaPrefs.edit { p ->
+            val rawWebDavPass = p[Keys.WEBDAV_PASS] ?: ""
+            val rawAiApiKey = p[Keys.AI_API_KEY] ?: ""
+            val decryptedWebDavPass = if (rawWebDavPass.isEmpty()) "" else com.example.ui.security.SecureCredentialStore.decrypt(rawWebDavPass)
+            val decryptedAiApiKey = if (rawAiApiKey.isEmpty()) "" else com.example.ui.security.SecureCredentialStore.decrypt(rawAiApiKey)
             val current = ReaderSettings(
                 appAppearance = p[Keys.APP_APPEARANCE] ?: "dark",
                 themeId = p[Keys.THEME_ID] ?: "obsidian",
@@ -280,13 +289,13 @@ class ReaderSettingsStore(private val context: Context) {
                 shelfPin = p[Keys.SHELF_PIN] ?: "1234",
                 webDavUrl = p[Keys.WEBDAV_URL] ?: "",
                 webDavUser = p[Keys.WEBDAV_USER] ?: "",
-                webDavPass = com.example.ui.security.SecureCredentialStore.decrypt(p[Keys.WEBDAV_PASS] ?: ""),
+                webDavPass = decryptedWebDavPass,
                 browserAdBlock = p[Keys.BROWSER_ADBLOCK] ?: true,
                 browserBlockImages = p[Keys.BROWSER_BLOCK_IMG] ?: false,
                 browserDesktopUa = p[Keys.BROWSER_DESKTOP_UA] ?: false,
                 browserUserscripts = p[Keys.BROWSER_USERSCRIPTS] ?: true,
                 aiProvider = p[Keys.AI_PROVIDER] ?: "gemini",
-                aiApiKey = com.example.ui.security.SecureCredentialStore.decrypt(p[Keys.AI_API_KEY] ?: ""),
+                aiApiKey = decryptedAiApiKey,
                 aiModel = p[Keys.AI_MODEL] ?: "gemini-2.0-flash",
                 aiBaseUrl = p[Keys.AI_BASE_URL] ?: "",
                 appLockEnabled = p[Keys.APP_LOCK_ENABLED] ?: false,
@@ -309,6 +318,7 @@ class ReaderSettingsStore(private val context: Context) {
                 rtlReading = p[Keys.RTL_READING] ?: false,
                 rsvpWpm = p[Keys.RSVP_WPM] ?: 320,
                 bookMetaJson = p[Keys.BOOK_META_JSON] ?: "",
+                resourceMode = p[Keys.RESOURCE_MODE] ?: "auto",
             )
             val next = transform(current)
             p[Keys.APP_APPEARANCE] = next.appAppearance
@@ -344,13 +354,17 @@ class ReaderSettingsStore(private val context: Context) {
             p[Keys.SHELF_PIN] = next.shelfPin
             p[Keys.WEBDAV_URL] = next.webDavUrl
             p[Keys.WEBDAV_USER] = next.webDavUser
-            p[Keys.WEBDAV_PASS] = com.example.ui.security.SecureCredentialStore.encrypt(next.webDavPass)
+            if (next.webDavPass != decryptedWebDavPass) {
+                p[Keys.WEBDAV_PASS] = if (next.webDavPass.isEmpty()) "" else com.example.ui.security.SecureCredentialStore.encrypt(next.webDavPass)
+            }
             p[Keys.BROWSER_ADBLOCK] = next.browserAdBlock
             p[Keys.BROWSER_BLOCK_IMG] = next.browserBlockImages
             p[Keys.BROWSER_DESKTOP_UA] = next.browserDesktopUa
             p[Keys.BROWSER_USERSCRIPTS] = next.browserUserscripts
             p[Keys.AI_PROVIDER] = next.aiProvider
-            p[Keys.AI_API_KEY] = com.example.ui.security.SecureCredentialStore.encrypt(next.aiApiKey)
+            if (next.aiApiKey != decryptedAiApiKey) {
+                p[Keys.AI_API_KEY] = if (next.aiApiKey.isEmpty()) "" else com.example.ui.security.SecureCredentialStore.encrypt(next.aiApiKey)
+            }
             p[Keys.AI_MODEL] = next.aiModel
             p[Keys.AI_BASE_URL] = next.aiBaseUrl
             p[Keys.APP_LOCK_ENABLED] = next.appLockEnabled
@@ -373,6 +387,7 @@ class ReaderSettingsStore(private val context: Context) {
             p[Keys.RTL_READING] = next.rtlReading
             p[Keys.RSVP_WPM] = next.rsvpWpm.coerceIn(120, 900)
             p[Keys.BOOK_META_JSON] = next.bookMetaJson
+            p[Keys.RESOURCE_MODE] = next.resourceMode
         }
     }
 

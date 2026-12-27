@@ -73,6 +73,9 @@ fun extractImagePath(paragraph: String): String? {
 private val SYSTEM_BOX_KEYWORDS = Regex(
     """(?i)\b(system|status|level|lv\.?|hp|mp|exp|xp|skill|quest|reward|alert|notice|notification|warning|title gained|achievement|class:|str:|agi:|int:|vit:|dex:|stats?)\b"""
 )
+private val DIALOGUE_QUOTE_REGEX = Regex("""["“][^"”]+["”]""")
+private val BIONIC_WORD_REGEX = Regex("""[A-Za-zÀ-ÖØ-öø-ÿ]{2,}""")
+private val FOOTNOTE_BADGE_REGEX = Regex("""\[\d+\]""")
 
 /**
  * Detects LitRPG / Progression Fantasy `[System]` stat or notification blocks so they render
@@ -126,9 +129,8 @@ fun buildStyledParagraph(
     }
 
     // Color-code quoted dialogue
-    if (colorCodeDialogue) {
-        val quoteRegex = Regex("""["“][^"”]+["”]""")
-        quoteRegex.findAll(text).forEach { m ->
+    if (colorCodeDialogue && (text.indexOf('"') >= 0 || text.indexOf('“') >= 0)) {
+        DIALOGUE_QUOTE_REGEX.findAll(text).forEach { m ->
             addStyle(
                 SpanStyle(color = theme.dialogueTint),
                 offset + m.range.first,
@@ -139,7 +141,7 @@ fun buildStyledParagraph(
 
     // Bionic reading anchors
     if (bionic) {
-        Regex("""[A-Za-zÀ-ÖØ-öø-ÿ]{2,}""").findAll(text).forEach { m ->
+        BIONIC_WORD_REGEX.findAll(text).forEach { m ->
             val len = m.value.length
             val boldLen = when {
                 len <= 3 -> 1
@@ -156,16 +158,18 @@ fun buildStyledParagraph(
     }
 
     // Subtle footnote marker styling
-    Regex("""\[\d+\]""").findAll(text).forEach { m ->
-        addStyle(
-            SpanStyle(
-                color = theme.accent,
-                fontWeight = FontWeight.SemiBold,
-                textDecoration = TextDecoration.Underline
-            ),
-            offset + m.range.first,
-            offset + m.range.last + 1
-        )
+    if (text.indexOf('[') >= 0) {
+        FOOTNOTE_BADGE_REGEX.findAll(text).forEach { m ->
+            addStyle(
+                SpanStyle(
+                    color = theme.accent,
+                    fontWeight = FontWeight.SemiBold,
+                    textDecoration = TextDecoration.Underline
+                ),
+                offset + m.range.first,
+                offset + m.range.last + 1
+            )
+        }
     }
 
     // Glowing spoken TTS word!

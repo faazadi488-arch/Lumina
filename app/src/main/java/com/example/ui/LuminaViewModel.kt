@@ -23,6 +23,8 @@ import com.example.data.ReadingStatEntity
 import com.example.data.ScraperJobEntity
 import com.example.data.SiteProfileEntity
 import com.example.data.VocabEntity
+import com.example.engine.AdaptiveConcurrencyGate
+import com.example.engine.AdaptiveResourceGovernor
 import com.example.engine.AmbientSoundPlayer
 import com.example.engine.AppErrorDiagnostics
 import com.example.engine.AppErrorReport
@@ -40,17 +42,24 @@ import com.example.engine.ScrapeSpeedConfig
 import com.example.engine.ScraperPreview
 import com.example.engine.TtsUiState
 import com.example.engine.WebNovelScraper
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 import java.time.LocalDate
+import java.util.concurrent.atomic.AtomicInteger
 
 data class ReaderSessionState(
     val book: BookEntity? = null,
@@ -77,6 +86,8 @@ data class SearchJumpTarget(
 data class DeletedBookSnapshot(
     val book: BookEntity,
     val chapters: List<ChapterEntity>,
+    val highlights: List<HighlightEntity> = emptyList(),
+    val glossary: List<GlossaryEntryEntity> = emptyList(),
 )
 
 class LuminaViewModel(application: Application) : AndroidViewModel(application) {
@@ -161,18 +172,39 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun dismissUndoDelete() {
+        val snapshot = _undoDeleteSnapshot.value ?: return
         _undoDeleteSnapshot.value = null
+        // Permanently delete app-owned generated cover file if no other book references it
+        val coverPath = snapshot.book.coverPath
+        if (coverPath.isNotBlank()) {
+            viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    val filesRoot = getApplication<Application>().filesDir.canonicalPath + java.io.File.separator
+                    val coverFile = java.io.File(coverPath)
+                    if (coverFile.exists() && coverFile.canonicalPath.startsWith(filesRoot)) {
+                        val stillUsed = books.value.any { it.coverPath == coverPath }
+                        if (!stillUsed) coverFile.delete()
+                    }
+                }
+            }
+        }
     }
 
     fun undoDeleteBook() {
         val snapshot = _undoDeleteSnapshot.value ?: return
         _undoDeleteSnapshot.value = null
         viewModelScope.launch {
-            repository.saveBookWithChapters(
+            val (newBookId, _) = repository.saveBookWithChapters(
                 book = snapshot.book.copy(id = 0L),
                 chapters = snapshot.chapters.map { it.copy(id = 0L, bookId = 0L) },
                 skipIfDuplicateHash = false
             )
+            snapshot.highlights.forEach { hl ->
+                repository.addHighlight(hl.copy(id = 0L, bookId = newBookId))
+            }
+            snapshot.glossary.forEach { entry ->
+                repository.addGlossaryEntry(entry.copy(id = 0L, bookId = newBookId))
+            }
             showToast("Restored \"${snapshot.book.title}\"")
         }
     }
@@ -209,18 +241,42 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
         if (backgroundTagJob?.isActive == true) return
         backgroundTagJob = viewModelScope.launch {
             delay(delayMs)
+            val appCtx = getApplication<Application>()
             val all = repository.getAllBooksOnce()
             val pending = all.filter { b ->
-                b.tags.isBlank() || b.tags.equals("EPUB", true) || b.tags.equals("PDF", true) ||
-                    (b.filePath.isNotBlank() && b.wordCount <= 0 && !b.collectionName.equals("PDFs", true))
+                b.tags.isBlank() || b.tags.equals("EPUB", true) || b.tags.equals("PDF", true)
             }
             if (pending.isEmpty()) return@launch
-            pending.forEachIndexed { idx, book ->
-                repository.setAutoTagStatus("Tagging in background (${idx + 1}/${pending.size})…")
-                runCatching {
-                    DeviceLibraryScanner.analyzeAndTagBookInBackground(getApplication(), book, repository)
-                }
-                delay(350L) // Yield so reading & scrolling stay silky smooth
+            val cursor = AtomicInteger(0)
+            val completed = AtomicInteger(0)
+            val gate = AdaptiveConcurrencyGate(appCtx)
+            val maxPossibleWorkers = 3.coerceAtMost(pending.size)
+            coroutineScope {
+                (0 until maxPossibleWorkers).map {
+                    async(Dispatchers.IO) {
+                        while (isActive) {
+                            val idx = cursor.getAndIncrement()
+                            if (idx >= pending.size) break
+                            val book = pending[idx]
+                            var profile = AdaptiveResourceGovernor.evaluate(appCtx)
+                            if (profile.isLowMemory) {
+                                delay(1400L)
+                                profile = AdaptiveResourceGovernor.evaluate(appCtx, forceRefresh = true)
+                            }
+                            gate.withAdaptivePermit({ it.taggingConcurrency }) {
+                                val doneNow = completed.incrementAndGet()
+                                repository.setAutoTagStatus(
+                                    "Tagging (${doneNow}/${pending.size} · ${profile.tier.label})…"
+                                )
+                                runCatching {
+                                    DeviceLibraryScanner.analyzeAndTagBookInBackground(appCtx, book, repository)
+                                }
+                            }
+                            val yieldMs = AdaptiveResourceGovernor.evaluate(appCtx).taggingYieldMs
+                            if (yieldMs > 0L) delay(yieldMs)
+                        }
+                    }
+                }.awaitAll()
             }
             repository.setAutoTagStatus("")
         }
@@ -231,6 +287,7 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
     private var readerChaptersJob: Job? = null
     private var readerHighlightsJob: Job? = null
     private var readerGlossaryJob: Job? = null
+    private var lazyLoadJob: Job? = null
     private var activeScraperJob: Job? = null
     private var lastLoadedChapterId: Long? = null
     private var sharedCookies: String = ""
@@ -253,6 +310,14 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
                     autoNextChapter = s.ttsAutoNextChapter
                 )
             }
+        }
+        viewModelScope.launch {
+            ttsEngine.state
+                .map { it.isPlaying }
+                .distinctUntilChanged()
+                .collect { playing ->
+                    AdaptiveResourceGovernor.setTtsActive(playing)
+                }
         }
         viewModelScope.launch {
             pronunciationRules.collect { rules ->
@@ -326,17 +391,23 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun addScanFolderUri(uri: Uri) {
-        val uriStr = uri.toString()
+        addScanFolderPath(uri.toString())
+    }
+
+    fun addScanFolderPath(path: String) {
+        val cleaned = path.trim()
+        if (cleaned.isBlank()) return
         val current = settings.value.libraryScanFolders.lines().map { it.trim() }.filter { it.isNotBlank() }
-        if (current.contains(uriStr)) {
+        if (current.contains(cleaned)) {
             showToast("Folder is already added")
             return
         }
-        val next = (current + uriStr).joinToString("\n")
+        val next = (current + cleaned).joinToString("\n")
+        val label = DeviceLibraryScanner.formatFolderDisplayName(cleaned)
         viewModelScope.launch {
             settingsStore.update { it.copy(libraryScanFolders = next) }
-            showToast("Folder added — scanning now for speed!")
-            startDeviceStorageScan(forceFullDevice = false)
+            showToast("Added \"$label\" — scanning now…")
+            scanSingleFolder(cleaned)
         }
     }
 
@@ -386,11 +457,10 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
                 if (added > 0) {
-                    showToast("Added $added book(s) instantly · tagging silently in background")
+                    showToast("Added $added new book(s) · tagging new books in background")
                     scheduleBackgroundTagging(delayMs = 2000L)
                 } else {
-                    showToast("Storage scan complete — library is up to date")
-                    scheduleBackgroundTagging(delayMs = 1500L)
+                    showToast("Folder is up to date — no new books found")
                 }
             } catch (e: Exception) {
                 showError(
@@ -398,6 +468,46 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
                         title = "Storage Scan Failed",
                         reason = "Could not finish scanning your folders for EPUB & PDF files.",
                         suggestion = "Make sure storage permission is granted or add your book folder directly in Library → Folders.",
+                        details = e.localizedMessage.orEmpty()
+                    )
+                )
+            } finally {
+                _isScanningStorage.value = false
+                _storageScanProgress.value = ""
+            }
+        }
+    }
+
+    fun scanSingleFolder(folderUriString: String) {
+        if (_isScanningStorage.value) {
+            showToast("Another update is already running…")
+            return
+        }
+        val friendlyName = DeviceLibraryScanner.formatFolderDisplayName(folderUriString)
+
+        _isScanningStorage.value = true
+        _storageScanProgress.value = "Updating $friendlyName…"
+        viewModelScope.launch {
+            try {
+                val (added, _) = DeviceLibraryScanner.scanCustomFolders(
+                    context = getApplication(),
+                    folderUriStrings = listOf(folderUriString),
+                    repository = repository,
+                    existingBooks = books.value,
+                    onProgress = { msg -> _storageScanProgress.value = "$friendlyName: $msg" }
+                )
+                if (added > 0) {
+                    showToast("Added $added new book(s) from $friendlyName")
+                    scheduleBackgroundTagging(delayMs = 1500L)
+                } else {
+                    showToast("$friendlyName is already up to date (saved tags kept)")
+                }
+            } catch (e: Exception) {
+                showError(
+                    AppErrorReport(
+                        title = "Folder Update Failed",
+                        reason = "Could not read books from \"$friendlyName\".",
+                        suggestion = "The folder permission may have expired. Remove and re-add the folder in Import.",
                         details = e.localizedMessage.orEmpty()
                     )
                 )
@@ -424,10 +534,12 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun openBook(bookId: Long) {
+        AdaptiveResourceGovernor.setReaderActive(true)
         readerBookJob?.cancel()
         readerChaptersJob?.cancel()
         readerHighlightsJob?.cancel()
         readerGlossaryJob?.cancel()
+        lazyLoadJob?.cancel()
 
         lastLoadedChapterId = null
         _readerState.value = ReaderSessionState()
@@ -452,7 +564,8 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
                     val bookNow = repository.getBookById(bookId)
                     if (bookNow != null && bookNow.filePath.isNotBlank()) {
                         lazyLoadAttempted = true
-                        viewModelScope.launch {
+                        lazyLoadJob?.cancel()
+                        lazyLoadJob = viewModelScope.launch {
                             lazyLoadChaptersFromSource(bookNow)
                         }
                     }
@@ -498,6 +611,7 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun closeReader() {
+        AdaptiveResourceGovernor.setReaderActive(false)
         statsTickJob?.cancel()
         ttsEngine.pause()
         ambientPlayer.stop()
@@ -599,14 +713,30 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun clearBookRecentRead(bookId: Long) {
+        viewModelScope.launch {
+            repository.clearRecentRead(bookId)
+            showToast("Removed from Recent Reads")
+        }
+    }
+
+    companion object {
+        private val PARAGRAPH_SPLIT_REGEX = Regex("""\n{2,}""")
+        private val SAFE_FILENAME_REGEX = Regex("[^a-zA-Z0-9._-]")
+        private val SLUG_SEP_REGEX = Regex("""[-_]+""")
+    }
+
     fun splitParagraphs(content: String): List<String> =
-        content.split(Regex("""\n{2,}""")).map { it.trim() }.filter { it.isNotBlank() }
+        content.split(PARAGRAPH_SPLIT_REGEX).map { it.trim() }.filter { it.isNotBlank() }
 
     fun updateSettings(transform: (ReaderSettings) -> ReaderSettings) {
         viewModelScope.launch {
+            val prev = settings.value
             settingsStore.update(transform)
-            val next = transform(settings.value)
-            ambientPlayer.play(next.ambientSound, next.ambientVolume)
+            val next = transform(prev)
+            if (next.ambientSound != prev.ambientSound || next.ambientVolume != prev.ambientVolume) {
+                ambientPlayer.play(next.ambientSound, next.ambientVolume)
+            }
         }
     }
 
@@ -628,7 +758,7 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
                 val outDir = java.io.File(context.getExternalFilesDir(null) ?: context.filesDir, "RepairedEPUBs")
                 outDir.mkdirs()
                 val rawName = uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.')
-                    ?.replace(Regex("[^a-zA-Z0-9._-]"), "_")?.take(40).orEmpty()
+                    ?.replace(SAFE_FILENAME_REGEX, "_")?.take(40).orEmpty()
                     .ifBlank { "book_${System.currentTimeMillis()}" }
                 val outFile = java.io.File(outDir, "${rawName}_repaired.epub")
                 context.contentResolver.openInputStream(uri)?.use { input ->
@@ -836,13 +966,16 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
         _unlockedHiddenShelf.value = false
     }
 
+    private var crossBookSearchJob: Job? = null
+
     fun runCrossBookSearch(query: String) {
-        viewModelScope.launch {
-            if (query.isBlank()) {
-                _crossBookResults.value = emptyList()
-            } else {
-                _crossBookResults.value = repository.searchAcrossBooks(query)
-            }
+        crossBookSearchJob?.cancel()
+        if (query.isBlank()) {
+            _crossBookResults.value = emptyList()
+            return
+        }
+        crossBookSearchJob = viewModelScope.launch {
+            _crossBookResults.value = repository.searchAcrossBooks(query)
         }
     }
 
@@ -851,7 +984,17 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
         if (clean.length < 2) return
         updateSettings { current ->
             val updated = (listOf(clean) + current.recentSearches.lines().map { it.trim() }.filter { it.isNotBlank() && !it.equals(clean, true) })
-                .take(10)
+                .take(25)
+            current.copy(recentSearches = updated.joinToString("\n"))
+        }
+    }
+
+    fun removeRecentSearch(query: String) {
+        val clean = query.trim()
+        updateSettings { current ->
+            val updated = current.recentSearches.lines()
+                .map { it.trim() }
+                .filter { it.isNotBlank() && !it.equals(clean, ignoreCase = true) }
             current.copy(recentSearches = updated.joinToString("\n"))
         }
     }
@@ -916,7 +1059,7 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
      */
     fun importFiles(uris: List<Uri>, getFileName: (Uri) -> String, customTitle: String = "", customAuthor: String = "") {
         if (uris.isEmpty()) return
-        viewModelScope.launch {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             val ctx = getApplication<Application>()
             var imported = 0
             var duplicates = 0
@@ -983,8 +1126,10 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
     fun deleteBook(book: BookEntity) {
         viewModelScope.launch {
             val savedChapters = runCatching { repository.getChaptersForBook(book.id) }.getOrDefault(emptyList())
+            val savedHighlights = runCatching { repository.getHighlightsOnce(book.id) }.getOrDefault(emptyList())
+            val savedGlossary = runCatching { repository.getGlossaryOnce(book.id) }.getOrDefault(emptyList())
             repository.deleteBook(book)
-            _undoDeleteSnapshot.value = DeletedBookSnapshot(book, savedChapters)
+            _undoDeleteSnapshot.value = DeletedBookSnapshot(book, savedChapters, savedHighlights, savedGlossary)
         }
     }
 
@@ -1228,7 +1373,7 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
         val tasks = urls.mapIndexed { idx, u ->
             val slugTitle = runCatching {
                 val seg = java.net.URI(u).path.trim('/').split('/').lastOrNull { it.isNotBlank() && it != "chapters" && it != "toc" }.orEmpty()
-                seg.replace(Regex("""[-_]+"""), " ").replaceFirstChar { it.uppercase() }.take(60)
+                seg.replace(SLUG_SEP_REGEX, " ").replaceFirstChar { it.uppercase() }.take(60)
             }.getOrDefault("").ifBlank { "Novel ${idx + 1}" }
             PendingScrapeTask(
                 mode = PendingScrapeTask.Mode.RANGE,

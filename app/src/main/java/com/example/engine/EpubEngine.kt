@@ -140,7 +140,7 @@ object EpubEngine {
                     when {
                         lower.endsWith(".epub") -> parseEpubStream(context, stream, baseTitle)
                         lower.endsWith(".html") || lower.endsWith(".htm") || lower.endsWith(".xhtml") -> {
-                            val raw = stream.bufferedReader().readText()
+                            val raw = readBoundedText(stream, MAX_TEXT_IMPORT_BYTES)
                             val (text, issues) = htmlToCleanParagraphs(raw)
                             val titleMatch = Regex("""<title[^>]*>([\s\S]*?)</title>""", RegexOption.IGNORE_CASE).find(raw)
                             val title = titleMatch?.groupValues?.get(1)?.trim()?.takeIf { it.isNotBlank() } ?: baseTitle
@@ -162,7 +162,7 @@ object EpubEngine {
                             )
                         }
                         lower.endsWith(".fb2") -> {
-                            val raw = stream.bufferedReader().readText()
+                            val raw = readBoundedText(stream, MAX_TEXT_IMPORT_BYTES)
                             val (text, issues) = htmlToCleanParagraphs(raw)
                             val chapters = convertPlainTextToChapters(text, baseTitle)
                             val coverPath = generateMinimalistCover(context, baseTitle, "FictionBook")
@@ -181,7 +181,7 @@ object EpubEngine {
                             )
                         }
                         lower.endsWith(".rtf") -> {
-                            val raw = stream.bufferedReader().readText()
+                            val raw = readBoundedText(stream, MAX_TEXT_IMPORT_BYTES)
                             val stripped = raw
                                 .replace(Regex("""\\[a-z]+\d* ?"""), " ")
                                 .replace(Regex("""[{}]"""), "")
@@ -205,7 +205,7 @@ object EpubEngine {
                         }
                         else -> {
                             // TXT / MD / any written format
-                            val raw = stream.bufferedReader().readText()
+                            val raw = readBoundedText(stream, MAX_TEXT_IMPORT_BYTES)
                             val cleaned = raw
                                 .replace(Regex("""^#{1,6}\s+""", RegexOption.MULTILINE), "")
                                 .replace("**", "")
@@ -231,16 +231,61 @@ object EpubEngine {
             }
         }
 
+    private val MAX_TEXT_IMPORT_BYTES = 24 * 1024 * 1024
+    private val MAX_EPUB_ENTRY_BYTES = 16 * 1024 * 1024
+    private val MAX_EPUB_TOTAL_BYTES = 96 * 1024 * 1024
+    private val MAX_EPUB_ENTRIES = 2500
+
+    private fun readBoundedBytes(input: InputStream, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream(minOf(maxBytes, 16 * 1024))
+        val buffer = ByteArray(8 * 1024)
+        var total = 0
+        while (total < maxBytes) {
+            val read = input.read(buffer, 0, minOf(buffer.size, maxBytes - total))
+            if (read <= 0) break
+            out.write(buffer, 0, read)
+            total += read
+        }
+        return out.toByteArray()
+    }
+
+    private fun readBoundedText(input: InputStream, maxBytes: Int): String =
+        readBoundedBytes(input, maxBytes).toString(Charsets.UTF_8)
+
+    private fun shouldKeepEpubEntry(entryName: String): Boolean {
+        val low = entryName.lowercase()
+        return low.endsWith(".opf") ||
+            low.endsWith(".ncx") ||
+            low.endsWith(".xhtml") ||
+            low.endsWith(".html") ||
+            low.endsWith(".htm") ||
+            low.endsWith(".xml") ||
+            low.endsWith(".jpg") ||
+            low.endsWith(".jpeg") ||
+            low.endsWith(".png") ||
+            low.endsWith(".webp") ||
+            low.endsWith(".gif")
+    }
+
     internal fun parseEpubStream(context: Context, input: InputStream, fallbackTitle: String): ParsedImportResult {
         val entries = mutableMapOf<String, ByteArray>()
-        ZipInputStream(input).use { zis ->
+        var totalBytesRead = 0
+        var entryCount = 0
+        ZipInputStream(java.io.BufferedInputStream(input, 32 * 1024)).use { zis ->
             var entry = zis.nextEntry
-            while (entry != null) {
-                if (!entry.isDirectory) {
-                    val out = ByteArrayOutputStream()
-                    zis.copyTo(out)
-                    entries[entry.name.replace('\\', '/')] = out.toByteArray()
+            while (entry != null && entryCount < MAX_EPUB_ENTRIES && totalBytesRead < MAX_EPUB_TOTAL_BYTES) {
+                entryCount++
+                val normalized = entry.name.replace('\\', '/').trimStart('/')
+                if (!entry.isDirectory && !normalized.contains("../") && shouldKeepEpubEntry(normalized)) {
+                    val remaining = (MAX_EPUB_TOTAL_BYTES - totalBytesRead).coerceAtLeast(0)
+                    val cap = minOf(MAX_EPUB_ENTRY_BYTES, remaining)
+                    if (cap > 0) {
+                        val bytes = readBoundedBytes(zis, cap)
+                        totalBytesRead += bytes.size
+                        entries[normalized] = bytes
+                    }
                 }
+                zis.closeEntry()
                 entry = zis.nextEntry
             }
         }
@@ -258,6 +303,16 @@ object EpubEngine {
         val title = tagValue("title") ?: fallbackTitle
         val author = tagValue("creator") ?: "Unknown Author"
         val description = tagValue("description").orEmpty()
+        val subjectTags = linkedMapOf<String, String>()
+        Regex("""<(?:dc:)?subject[^>]*>([\s\S]*?)</(?:dc:)?subject>""", RegexOption.IGNORE_CASE)
+            .findAll(opfText)
+            .forEach { m ->
+                val raw = Html.fromHtml(m.groupValues[1], Html.FROM_HTML_MODE_LEGACY).toString().trim()
+                Ao3AutoTagger.splitMetadataValues(raw).forEach { clean ->
+                    val k = clean.lowercase()
+                    if (!subjectTags.containsKey(k)) subjectTags[k] = clean
+                }
+            }
         val sourceUrl = Regex("""<meta\s+name="lumina:sourceUrl"\s+content="([^"]+)"""")
             .find(opfText)?.groupValues?.get(1).orEmpty()
 
@@ -353,7 +408,11 @@ object EpubEngine {
                 title = title,
                 author = author,
                 description = description,
-                tags = if (totalRepairs > 0) "EPUB, Auto-Repaired" else "EPUB",
+                tags = buildList {
+                    addAll(subjectTags.values.take(Ao3AutoTagger.MAX_ALL_TAGS - 2))
+                    if (none { it.equals("EPUB", ignoreCase = true) }) add("EPUB")
+                    if (totalRepairs > 0 && none { it.equals("Auto-Repaired", ignoreCase = true) }) add("Auto-Repaired")
+                }.joinToString(", "),
                 sourceUrl = sourceUrl,
                 lastDownloadedChapter = finalChapters.size,
                 totalChapters = finalChapters.size,

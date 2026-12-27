@@ -96,7 +96,11 @@ import com.example.data.ReadingStatEntity
 import com.example.data.ScraperJobEntity
 import com.example.data.SiteProfileEntity
 import com.example.data.VocabEntity
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import com.example.engine.AdaptiveResourceGovernor
 import com.example.engine.DeviceLibraryScanner
+import com.example.engine.ResourcePolicy
 import com.example.engine.ScraperPreview
 import com.example.engine.SiteAdapterEngine
 import com.example.engine.SiteProfileCatalog
@@ -139,7 +143,7 @@ fun StudioScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .background(androidx.compose.ui.graphics.Color.Transparent)
             .statusBarsPadding()
     ) {
         Row(
@@ -567,7 +571,7 @@ private fun WebScraperTab(
     // Scrape Several Novels Together (Browser Queue + Multi-URL Paste)
     StudioCard(title = "Scrape Several Novels Together") {
         Text(
-            "Scrapes up to 3 novels in parallel in the background. Each EPUB & its chapter files are saved to Downloads/Lumina and named \"Title (Ch. First–Last)\".",
+            "Automatically scales parallel novels (1–5) from device RAM, battery, and active reading state. Each EPUB is saved to Downloads/Lumina as \"Title (Ch. First–Last)\".",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -1377,6 +1381,48 @@ private fun StatsAndSyncTab(
             shape = RoundedCornerShape(12.dp)
         ) {
             Text("Export Local Backup (JSON)")
+        }
+    }
+
+    // Smart Resource Governor (live RAM, battery, thermal & concurrency monitor)
+    val resourceProfile by AdaptiveResourceGovernor.profileFlow.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) {
+        AdaptiveResourceGovernor.evaluate(context, forceRefresh = true)
+    }
+    @OptIn(ExperimentalLayoutApi::class)
+    StudioCard(title = "Smart Resource Engine", badge = resourceProfile.tier.label) {
+        Text(
+            resourceProfile.reasonSummary,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.primary,
+            fontWeight = FontWeight.Medium
+        )
+        Text(
+            "Automatically gives background scraping and EPUB tagging more workers when your phone has free memory and power, and scales back while you read or battery runs low.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            StatMetric("Free RAM", "${resourceProfile.freeRamMb} MB")
+            StatMetric("Workers", "${resourceProfile.scrapeParallelism}× / ${resourceProfile.taggingConcurrency}×")
+            StatMetric("Battery", if (resourceProfile.isCharging) "Charging" else "${resourceProfile.batteryPercent}%")
+        }
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            ResourcePolicy.entries.forEach { policy ->
+                FilterChip(
+                    selected = settings.resourceMode == policy.id,
+                    onClick = {
+                        viewModel.updateSettings { it.copy(resourceMode = policy.id) }
+                        AdaptiveResourceGovernor.setUserPolicy(policy.id)
+                        AdaptiveResourceGovernor.evaluate(context, forceRefresh = true)
+                    },
+                    label = { Text(policy.label, maxLines = 1) },
+                    modifier = Modifier.testTag("studio_resource_policy_${policy.id}")
+                )
+            }
         }
     }
 

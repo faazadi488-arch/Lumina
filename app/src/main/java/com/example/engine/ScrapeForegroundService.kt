@@ -29,8 +29,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -38,7 +36,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * reliably in the background even if the user closes or swipes away the app.
  *
  * Supports:
- *  - Parallel batch scraping (up to 3 novels simultaneously)
+ *  - Adaptive parallel batch scraping (1–5 novels dynamically scaled by device resources)
  *  - Live progress notification with a "Stop & Save" action button
  *  - Automatic EPUB naming: "<Novel Title> (Ch. First–Last)"
  *  - Graceful stop: saves every chapter already scraped into an EPUB file in the Library
@@ -48,15 +46,20 @@ class ScrapeForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var repository: LuminaRepository
     private lateinit var notificationManager: NotificationManager
+    private val cachedSettings = java.util.concurrent.atomic.AtomicReference(com.example.data.ReaderSettings())
 
     override fun onCreate() {
         super.onCreate()
         val settingsStore = ReaderSettingsStore(applicationContext)
         val db = LuminaDatabase.getInstance(applicationContext)
-        val aiRepo = UniversalAiRepository { kotlinx.coroutines.runBlocking { settingsStore.settingsFlow.first() } }
+        val aiRepo = UniversalAiRepository { cachedSettings.get() }
         repository = LuminaRepository(applicationContext, db.luminaDao(), settingsStore, aiRepo)
         notificationManager = getSystemService(NotificationManager::class.java)
         ensureChannel()
+        serviceScope.launch {
+            runCatching { settingsStore.settingsFlow.first() }
+                .onSuccess { cachedSettings.set(it) }
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -233,7 +236,8 @@ class ScrapeForegroundService : Service() {
         }
 
         /**
-         * Executes one or several novels together (up to 3 in parallel), compiling every
+         * Executes one or several novels together with adaptive parallelism (1–5 novels
+         * dynamically scaled by RAM, battery, thermals, and active reading state), compiling every
          * novel's scraped chapters into a real EPUB named "<Title> (Ch. First–Last)".
          * If stopped early via ScrapeJobCoordinator.requestStopAndSave(), saves every chapter
          * scraped so far instead of discarding them.
@@ -244,7 +248,7 @@ class ScrapeForegroundService : Service() {
             tasks: List<PendingScrapeTask>,
             onNotify: (msg: String, done: Int, total: Int) -> Unit = { _, _, _ -> },
         ): Triple<String, Int, Long?> = coroutineScope {
-            val semaphore = Semaphore(3)
+            val gate = AdaptiveConcurrencyGate(context)
             val totalEstAll = tasks.sumOf {
                 if (it.mode == PendingScrapeTask.Mode.AUTO_BROWSER) {
                     it.chapterLinks.size.coerceAtLeast(1)
@@ -259,8 +263,8 @@ class ScrapeForegroundService : Service() {
 
             val results = tasks.map { task ->
                 async(Dispatchers.IO) {
-                    semaphore.withPermit {
-                        if (ScrapeJobCoordinator.shouldStop()) return@withPermit null
+                    gate.withAdaptivePermit({ it.scrapeParallelism }) {
+                        if (ScrapeJobCoordinator.shouldStop()) return@withAdaptivePermit null
                         val baseTitle = task.title.trim().ifBlank { "Web Novel" }
                         val finalAuthor = task.author.trim().ifBlank { "Web Novel" }
                         val estCount = if (task.mode == PendingScrapeTask.Mode.AUTO_BROWSER) {
@@ -347,7 +351,7 @@ class ScrapeForegroundService : Service() {
                                     updatedAt = System.currentTimeMillis()
                                 )
                             )
-                            return@withPermit null
+                            return@withAdaptivePermit null
                         }
 
                         val namedTitle = formatScrapedNovelTitle(baseTitle, chapters, task.startChapter)

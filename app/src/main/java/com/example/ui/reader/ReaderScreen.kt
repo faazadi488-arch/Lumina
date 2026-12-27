@@ -103,6 +103,8 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -135,6 +137,9 @@ import kotlin.math.abs
 
 private enum class ReaderSheet { NONE, CHAPTERS, DISPLAY, AUDIO, TOOLS }
 
+private val READER_FOOTNOTE_REGEX = Regex("""\[\d+\]""")
+private val READER_WS_SPLIT_REGEX = Regex("""\s+""")
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun ReaderScreen(
@@ -162,11 +167,33 @@ fun ReaderScreen(
 
     val theme = remember(settings.themeId) { ReaderThemePreset.fromId(settings.themeId) }
     val fontOption = remember(settings.fontId) { ReaderFontOption.fromId(settings.fontId) }
+    var liveFontSizeSp by remember(settings.fontSizeSp) { mutableFloatStateOf(settings.fontSizeSp) }
+    var liveWarmDimFilter by remember(settings.warmDimFilter) { mutableFloatStateOf(settings.warmDimFilter) }
+
     val chapter = readerState.chapters.getOrNull(readerState.currentChapterIndex)
-    val allChapterParagraphs = remember(readerState.chapters) {
-        readerState.chapters.map { viewModel.splitParagraphs(it.content) }
+    val trimEpoch by com.example.engine.AdaptiveResourceGovernor.trimEpoch.collectAsStateWithLifecycle()
+    val chapterCacheLimit = remember(bookId, readerState.chapters.size, trimEpoch) {
+        com.example.engine.AdaptiveResourceGovernor.evaluate(context).readerChapterCacheLimit
     }
-    val paragraphs = allChapterParagraphs.getOrNull(readerState.currentChapterIndex) ?: emptyList()
+    val liveCacheLimit by rememberUpdatedState(chapterCacheLimit)
+    val chapterParagraphCache = remember(readerState.chapters) {
+        object : LinkedHashMap<Int, List<String>>(8, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, List<String>>?): Boolean =
+                size > liveCacheLimit
+        }
+    }
+    LaunchedEffect(trimEpoch) {
+        if (trimEpoch > 0) chapterParagraphCache.clear()
+    }
+    fun chapterParagraphs(idx: Int): List<String> {
+        if (idx !in readerState.chapters.indices) return emptyList()
+        return chapterParagraphCache.getOrPut(idx) {
+            viewModel.splitParagraphs(readerState.chapters[idx].content)
+        }
+    }
+    val paragraphs = remember(readerState.chapters, readerState.currentChapterIndex) {
+        chapterParagraphs(readerState.currentChapterIndex)
+    }
 
     val haptic = LocalHapticFeedback.current
     val readerFocusRequester = remember { FocusRequester() }
@@ -235,7 +262,7 @@ fun ReaderScreen(
         if (readerState.currentChapterIndex != targetCh) {
             viewModel.selectChapter(targetCh)
         }
-        val chParagraphs = allChapterParagraphs.getOrNull(targetCh).orEmpty()
+        val chParagraphs = chapterParagraphs(targetCh)
         val needle = jump.query.trim().removePrefix("#").removePrefix("tag:").trim()
         val matchedIdx = if (needle.length >= 2) {
             chParagraphs.indexOfFirst { it.contains(needle, ignoreCase = true) }
@@ -287,7 +314,7 @@ fun ReaderScreen(
             if (c == targetChIdx) {
                 return cursor + 1 + targetPIdx.coerceAtLeast(0)
             }
-            val pCount = allChapterParagraphs.getOrNull(c)?.size ?: 0
+            val pCount = chapterParagraphs(c).size
             cursor += 1 + pCount + 1 // header + paragraphs + end divider/footer
         }
         return null
@@ -298,7 +325,7 @@ fun ReaderScreen(
         var cursor = 0
         for (c in loadedStartChapterIdx..loadedEndChapterIdx) {
             if (c == targetChIdx) return cursor
-            val pCount = allChapterParagraphs.getOrNull(c)?.size ?: 0
+            val pCount = chapterParagraphs(c).size
             cursor += 1 + pCount + 1
         }
         return null
@@ -505,7 +532,7 @@ fun ReaderScreen(
                     var pinched = false
                     var movedSignificantly = false
                     var accumZoom = 1f
-                    val startFont = settings.fontSizeSp
+                    val startFont = liveFontSizeSp
 
                     do {
                         val event = awaitPointerEvent()
@@ -519,7 +546,7 @@ fun ReaderScreen(
                                 movedSignificantly = true
                                 accumZoom *= zoom
                                 val nextSize = (startFont * accumZoom).coerceIn(13f, 28f)
-                                viewModel.updateSettings { it.copy(fontSizeSp = nextSize) }
+                                liveFontSizeSp = nextSize
                                 flashHud("Text size ${nextSize.toInt()} sp")
                             }
                         } else if (pressedCount == 1 && !pinched) {
@@ -531,6 +558,11 @@ fun ReaderScreen(
                             if (abs(totalDx) > 20f || abs(totalDy) > 20f) movedSignificantly = true
                         }
                     } while (event.changes.any { it.pressed })
+
+                    if (pinched) {
+                        val committedSize = liveFontSizeSp
+                        viewModel.updateSettings { it.copy(fontSizeSp = committedSize) }
+                    }
 
                     if (maxPointers >= 2 && !pinched && !movedSignificantly) {
                         // Clean two-finger tap -> toggle Play/Pause TTS
@@ -616,9 +648,9 @@ fun ReaderScreen(
                                 chapter.title,
                                 color = theme.ink,
                                 fontFamily = fontOption.fontFamily,
-                                fontSize = (settings.fontSizeSp + 6).sp,
+                                fontSize = (liveFontSizeSp + 6).sp,
                                 fontWeight = FontWeight.Bold,
-                                lineHeight = (settings.fontSizeSp + 12).sp,
+                                lineHeight = (liveFontSizeSp + 12).sp,
                             )
                             Spacer(Modifier.height(6.dp))
                         }
@@ -630,7 +662,7 @@ fun ReaderScreen(
                                 paragraphIndex = globalIdx,
                                 theme = theme,
                                 fontFamily = fontOption.fontFamily,
-                                fontSizeSp = settings.fontSizeSp,
+                                fontSizeSp = liveFontSizeSp,
                                 lineHeightMult = settings.lineHeightMultiplier,
                                 bionic = settings.bionicReading,
                                 colorCodeDialogue = settings.colorCodeDialogue,
@@ -664,7 +696,7 @@ fun ReaderScreen(
                                     paragraphIndex = globalIdx,
                                     theme = theme,
                                     fontFamily = fontOption.fontFamily,
-                                    fontSizeSp = settings.fontSizeSp,
+                                    fontSizeSp = liveFontSizeSp,
                                     lineHeightMult = settings.lineHeightMultiplier,
                                     bionic = settings.bionicReading,
                                     colorCodeDialogue = settings.colorCodeDialogue,
@@ -705,7 +737,7 @@ fun ReaderScreen(
                     val endIdx = loadedEndChapterIdx.coerceIn(loadedStartChapterIdx, readerState.chapters.lastIndex)
                     for (chIdx in loadedStartChapterIdx..endIdx) {
                         val chItem = readerState.chapters.getOrNull(chIdx) ?: continue
-                        val chParagraphs = allChapterParagraphs.getOrNull(chIdx) ?: emptyList()
+                        val chParagraphs = chapterParagraphs(chIdx)
 
                         item(key = "ch_hdr_$chIdx") {
                             Column(
@@ -737,9 +769,9 @@ fun ReaderScreen(
                                     chItem.title,
                                     color = theme.ink,
                                     fontFamily = fontOption.fontFamily,
-                                    fontSize = (settings.fontSizeSp + 8).sp,
+                                    fontSize = (liveFontSizeSp + 8).sp,
                                     fontWeight = FontWeight.Bold,
-                                    lineHeight = (settings.fontSizeSp + 14).sp,
+                                    lineHeight = (liveFontSizeSp + 14).sp,
                                     modifier = Modifier.combinedClickable(
                                         onClick = { showChrome = !showChrome }
                                     )
@@ -787,7 +819,7 @@ fun ReaderScreen(
                                 paragraphIndex = pIdx,
                                 theme = theme,
                                 fontFamily = fontOption.fontFamily,
-                                fontSizeSp = settings.fontSizeSp,
+                                fontSizeSp = liveFontSizeSp,
                                 lineHeightMult = settings.lineHeightMultiplier,
                                 bionic = settings.bionicReading,
                                 colorCodeDialogue = settings.colorCodeDialogue,
@@ -863,9 +895,9 @@ fun ReaderScreen(
                                 chapter?.title.orEmpty(),
                                 color = theme.ink,
                                 fontFamily = fontOption.fontFamily,
-                                fontSize = (settings.fontSizeSp + 8).sp,
+                                fontSize = (liveFontSizeSp + 8).sp,
                                 fontWeight = FontWeight.Bold,
-                                lineHeight = (settings.fontSizeSp + 14).sp,
+                                lineHeight = (liveFontSizeSp + 14).sp,
                                 modifier = Modifier.combinedClickable(
                                     onClick = { showChrome = !showChrome }
                                 )
@@ -912,7 +944,7 @@ fun ReaderScreen(
                             paragraphIndex = idx,
                             theme = theme,
                             fontFamily = fontOption.fontFamily,
-                            fontSizeSp = settings.fontSizeSp,
+                            fontSizeSp = liveFontSizeSp,
                             lineHeightMult = settings.lineHeightMultiplier,
                             bionic = settings.bionicReading,
                             colorCodeDialogue = settings.colorCodeDialogue,
@@ -1011,10 +1043,19 @@ fun ReaderScreen(
                     .fillMaxHeight(0.72f)
                     .align(Alignment.CenterStart)
                     .pointerInput(Unit) {
-                        detectVerticalDragGestures { _, dragAmount ->
+                        detectVerticalDragGestures(
+                            onDragEnd = {
+                                val committed = liveWarmDimFilter
+                                viewModel.updateSettings { it.copy(warmDimFilter = committed) }
+                            },
+                            onDragCancel = {
+                                val committed = liveWarmDimFilter
+                                viewModel.updateSettings { it.copy(warmDimFilter = committed) }
+                            }
+                        ) { _, dragAmount ->
                             val delta = (dragAmount / 800f)
-                            val next = (settings.warmDimFilter + delta).coerceIn(0f, 0.65f)
-                            viewModel.updateSettings { it.copy(warmDimFilter = next) }
+                            val next = (liveWarmDimFilter + delta).coerceIn(0f, 0.65f)
+                            liveWarmDimFilter = next
                             flashHud("Warm dimmer ${(next * 100).toInt()}%")
                         }
                     }
@@ -1159,7 +1200,7 @@ fun ReaderScreen(
             visible = ttsMenuActive && !dimLocked,
             collapsed = ttsMenuCollapsed,
             ttsState = ttsState,
-            totalParagraphs = allChapterParagraphs.getOrNull(ttsState.chapterIndex)?.size ?: paragraphs.size,
+            totalParagraphs = if (ttsState.chapterIndex == readerState.currentChapterIndex) paragraphs.size else chapterParagraphs(ttsState.chapterIndex).size,
             settings = settings,
             theme = theme,
             onCollapse = { ttsMenuCollapsed = true },
@@ -1259,20 +1300,19 @@ fun ReaderScreen(
         }
 
         // Night-time blue-light filter / warm dimming overlay
-        if (settings.warmDimFilter > 0.01f) {
+        if (liveWarmDimFilter > 0.01f) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color(0xFFFF7A18).copy(alpha = settings.warmDimFilter * 0.24f))
-                    .background(Color.Black.copy(alpha = settings.warmDimFilter * 0.55f))
+                    .background(Color(0xFFFF7A18).copy(alpha = liveWarmDimFilter * 0.24f))
+                    .background(Color.Black.copy(alpha = liveWarmDimFilter * 0.55f))
             )
         }
 
         // Auto-Dimming Screen Lock overlay while listening to TTS
         if (dimLocked) {
-            val activeParagraph = allChapterParagraphs
-                .getOrNull(ttsState.chapterIndex)
-                ?.getOrNull(ttsState.paragraphIndex)
+            val activeParagraph = chapterParagraphs(ttsState.chapterIndex)
+                .getOrNull(ttsState.paragraphIndex)
                 .orEmpty()
             Box(
                 modifier = Modifier
@@ -1437,7 +1477,7 @@ fun ReaderScreen(
                             Text("Inline Translate")
                         }
                         TextButton(onClick = {
-                            val firstWord = pText.split(Regex("\\s+")).firstOrNull { it.length > 4 } ?: pText.take(16)
+                            val firstWord = pText.split(READER_WS_SPLIT_REGEX).firstOrNull { it.length > 4 } ?: pText.take(16)
                             viewModel.saveVocabWord(firstWord.trim(',', '.', '"', '“', '”'), pText.take(160), "Saved from chapter", settings.targetTranslationLang)
                             selectedParagraphForAction = null
                         }) {
@@ -1551,6 +1591,30 @@ private fun ReaderParagraphBlock(
     }
 
     val isSystemBox = remember(text) { isSystemBoxParagraph(text) }
+    val styledText = remember(
+        text,
+        theme,
+        bionic,
+        colorCodeDialogue,
+        isSystemBox,
+        highlightColorIndex,
+        activeWordStart,
+        activeWordEnd,
+        glowEnabled,
+        indentFirstLine
+    ) {
+        buildStyledParagraph(
+            text = text,
+            theme = theme,
+            bionic = bionic,
+            colorCodeDialogue = if (isSystemBox) false else colorCodeDialogue,
+            highlightColorIndex = highlightColorIndex,
+            activeWordStart = activeWordStart,
+            activeWordEnd = activeWordEnd,
+            glowEnabled = glowEnabled,
+            indentFirstLine = if (isSystemBox) false else indentFirstLine
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -1558,7 +1622,7 @@ private fun ReaderParagraphBlock(
             .clip(RoundedCornerShape(8.dp))
             .combinedClickable(
                 onClick = {
-                    if (Regex("""\[\d+\]""").containsMatchIn(text)) {
+                    if (text.contains('[') && READER_FOOTNOTE_REGEX.containsMatchIn(text)) {
                         onTapFootnote("Linked note detected inside this paragraph. Check chapter footnotes for full citation.")
                     } else onTap()
                 },
@@ -1575,17 +1639,7 @@ private fun ReaderParagraphBlock(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = buildStyledParagraph(
-                        text = text,
-                        theme = theme,
-                        bionic = bionic,
-                        colorCodeDialogue = false,
-                        highlightColorIndex = highlightColorIndex,
-                        activeWordStart = activeWordStart,
-                        activeWordEnd = activeWordEnd,
-                        glowEnabled = glowEnabled,
-                        indentFirstLine = false
-                    ),
+                    text = styledText,
                     color = theme.ink,
                     fontFamily = FontFamily.Monospace,
                     fontSize = (fontSizeSp * 0.88f).sp,
@@ -1595,17 +1649,7 @@ private fun ReaderParagraphBlock(
             }
         } else {
             Text(
-                text = buildStyledParagraph(
-                    text = text,
-                    theme = theme,
-                    bionic = bionic,
-                    colorCodeDialogue = colorCodeDialogue,
-                    highlightColorIndex = highlightColorIndex,
-                    activeWordStart = activeWordStart,
-                    activeWordEnd = activeWordEnd,
-                    glowEnabled = glowEnabled,
-                    indentFirstLine = indentFirstLine
-                ),
+                text = styledText,
                 color = theme.ink,
                 fontFamily = fontFamily,
                 fontSize = fontSizeSp.sp,

@@ -25,6 +25,9 @@ data class EpubAnalysisResult(
     val description: String,
     val insideTags: List<String>,
     val fandomTags: List<String>,
+    val characterTags: List<String> = emptyList(),
+    val relationshipTags: List<String> = emptyList(),
+    val frontSample: String = "",
     val wordCount: Int,
     val chapterCount: Int,
 )
@@ -131,20 +134,52 @@ object DeviceLibraryScanner {
         "Stranger Things" to listOf("stranger things", "hawkins", "upside down", "demogorgon"),
     )
 
+    private class CompiledFandomMatcher(
+        val fandom: String,
+        val shortRegexes: List<Regex>,
+        val longKeywords: List<String>,
+    )
+
+    private val compiledFandomMatchers: List<CompiledFandomMatcher> by lazy {
+        fandomSignatures.map { (fandom, keywords) ->
+            val short = mutableListOf<Regex>()
+            val long = mutableListOf<String>()
+            for (kw in keywords) {
+                if (kw.length <= 4) {
+                    short.add(Regex("""\b${Regex.escape(kw)}\b"""))
+                } else {
+                    long.add(kw)
+                }
+            }
+            CompiledFandomMatcher(fandom, short, long)
+        }
+    }
+
+    private val OPF_TITLE_REGEX = Regex("""<dc:title[^>]*>([\s\S]*?)</dc:title>""", RegexOption.IGNORE_CASE)
+    private val OPF_CREATOR_REGEX = Regex("""<dc:creator[^>]*>([\s\S]*?)</dc:creator>""", RegexOption.IGNORE_CASE)
+    private val OPF_DESC_REGEX = Regex("""<dc:description[^>]*>([\s\S]*?)</dc:description>""", RegexOption.IGNORE_CASE)
+    private val OPF_SUBJECT_REGEX = Regex("""<dc:subject[^>]*>([\s\S]*?)</dc:subject>""", RegexOption.IGNORE_CASE)
+    private val HTML_SCRIPT_STYLE_REGEX = Regex("""<(script|style)[^>]*>[\s\S]*?</\1>""", RegexOption.IGNORE_CASE)
+    private val HTML_TAG_REGEX = Regex("""<[^>]+>""")
+    private val MULTI_WS_REGEX = Regex("""\s+""")
+    private val INLINE_META_LABEL_REGEX = Regex(
+        """\b(Fandoms?|Relationships?|Pairings?|Ships?|Main\s+Characters?|Characters?|Cast|Additional\s+Tags?|Freeform\s+Tags?|Genres?|Category|Categories|Rating|Archive\s+Warnings?|Warnings?|Tags)\s*:\s*([^\n]{1,600})""",
+        RegexOption.IGNORE_CASE
+    )
+    private val REL_CHAR_LABEL_REGEX = Regex(
+        """\b(Relationships?|Pairings?|Ships?|Main\s+Characters?|Characters?|Cast)\s*:\s*([^\n]{1,600})""",
+        RegexOption.IGNORE_CASE
+    )
+
     private fun detectFandoms(text: String): List<String> {
         if (text.isBlank()) return emptyList()
         val lower = text.lowercase()
         val hits = mutableListOf<String>()
-        for ((fandom, keywords) in fandomSignatures) {
-            if (keywords.any { kw ->
-                    if (kw.length <= 4) {
-                        Regex("""\b${Regex.escape(kw)}\b""").containsMatchIn(lower)
-                    } else {
-                        lower.contains(kw)
-                    }
-                }
-            ) {
-                hits.add(fandom)
+        for (matcher in compiledFandomMatchers) {
+            val matched = matcher.longKeywords.any { lower.contains(it) } ||
+                matcher.shortRegexes.any { it.containsMatchIn(lower) }
+            if (matched) {
+                hits.add(matcher.fandom)
                 if (hits.size >= 3) break
             }
         }
@@ -172,32 +207,29 @@ object DeviceLibraryScanner {
             }
             if (opfEntry != null) {
                 val opf = zip.getInputStream(opfEntry).bufferedReader(Charsets.UTF_8).use { it.readText() }
-                Regex("""<dc:title[^>]*>([\s\S]*?)</dc:title>""", RegexOption.IGNORE_CASE)
+                OPF_TITLE_REGEX
                     .find(opf)?.groupValues?.get(1)
                     ?.let { cleanXmlText(it) }
                     ?.takeIf { it.isNotBlank() }
                     ?.let { title = it }
-                Regex("""<dc:creator[^>]*>([\s\S]*?)</dc:creator>""", RegexOption.IGNORE_CASE)
+                OPF_CREATOR_REGEX
                     .find(opf)?.groupValues?.get(1)
                     ?.let { cleanXmlText(it) }
                     ?.takeIf { it.isNotBlank() }
                     ?.let { author = it }
-                Regex("""<dc:description[^>]*>([\s\S]*?)</dc:description>""", RegexOption.IGNORE_CASE)
+                OPF_DESC_REGEX
                     .find(opf)?.groupValues?.get(1)
                     ?.let { cleanXmlText(it) }
                     ?.let { description = it.take(600) }
 
-                // All <dc:subject> tags embedded inside the EPUB
-                Regex("""<dc:subject[^>]*>([\s\S]*?)</dc:subject>""", RegexOption.IGNORE_CASE)
+                // All <dc:subject> tags embedded inside the EPUB (preserve '/' for AO3 ships like A/B)
+                OPF_SUBJECT_REGEX
                     .findAll(opf)
                     .forEach { m ->
                         val rawSub = cleanXmlText(m.groupValues[1])
-                        rawSub.split(Regex("""[,;|/]+""")).forEach { piece ->
-                            val clean = piece.trim()
-                            if (clean.length in 2..36 && !clean.equals("unknown", true)) {
-                                insideTags.add(clean)
-                                fandomHints.append(' ').append(clean)
-                            }
+                        Ao3AutoTagger.splitMetadataValues(rawSub).forEach { clean ->
+                            insideTags.add(clean)
+                            fandomHints.append(' ').append(clean)
                         }
                     }
             }
@@ -226,9 +258,9 @@ object DeviceLibraryScanner {
                 }.getOrDefault("")
                 if (raw.isBlank()) return@forEachIndexed
                 val plain = raw
-                    .replace(Regex("""<(script|style)[^>]*>[\s\S]*?</\1>""", RegexOption.IGNORE_CASE), " ")
-                    .replace(Regex("""<[^>]+>"""), " ")
-                    .replace(Regex("""\s+"""), " ")
+                    .replace(HTML_SCRIPT_STYLE_REGEX, " ")
+                    .replace(HTML_TAG_REGEX, " ")
+                    .replace(MULTI_WS_REGEX, " ")
                     .trim()
                 totalWords += plain.split(' ').count { it.isNotBlank() }
 
@@ -240,6 +272,24 @@ object DeviceLibraryScanner {
                 }
             }
 
+            val characterTags = linkedSetOf<String>()
+            val relationshipTags = linkedSetOf<String>()
+            val frontText = frontSample.toString().take(8000)
+            extractCharacterAndRelationshipTags(
+                sources = listOf(description, frontText),
+                insideTags = insideTags,
+                characterTags = characterTags,
+                relationshipTags = relationshipTags
+            )
+
+            // Also treat any A/B or A & B <dc:subject> tags as relationships
+            insideTags.forEach { t ->
+                if (Ao3AutoTagger.isRelationshipTag(t)) {
+                    relationshipTags.add(t)
+                    Ao3AutoTagger.extractNamesFromRelationship(t).forEach { characterTags.add(it) }
+                }
+            }
+
             val combinedForFandom = "$title $description $fandomHints ${frontSample.take(4500)}"
             val detectedFandoms = detectFandoms(combinedForFandom)
 
@@ -247,40 +297,69 @@ object DeviceLibraryScanner {
                 title = title,
                 author = author,
                 description = description,
-                insideTags = insideTags.take(12),
+                insideTags = insideTags.take(30),
                 fandomTags = detectedFandoms,
+                characterTags = characterTags.take(20),
+                relationshipTags = relationshipTags.take(15),
+                frontSample = frontText,
                 wordCount = totalWords,
                 chapterCount = contentEntries.size.coerceAtLeast(1)
             )
         }
     }.getOrNull()
 
+    private val metaLabelBoundary = Regex(
+        """(?=\s*(?:Rating|Archive\s+Warnings?|Warnings?|Category|Categories|Fandoms?|Relationships?|Pairings?|Ships?|Main\s+Characters?|Characters?|Cast|Additional\s+Tags?|Freeform\s+Tags?|Tags|Genres?|Summary|Words|Word\s+Count|Chapters|Published|Updated|Completed|Language|Collections?|Series|Stats|Status|Author|Notes?)\s*:|$)""",
+        RegexOption.IGNORE_CASE
+    )
+
     private fun extractInlineMetaTags(
         text: String,
         insideTags: MutableSet<String>,
         fandomHints: StringBuilder,
     ) {
-        val labelRegex = Regex(
-            """\b(Fandoms?|Additional Tags?|Freeform Tags?|Genres?|Category|Rating|Tags)\s*:\s*([^\n]{2,180})""",
-            RegexOption.IGNORE_CASE
-        )
-        labelRegex.findAll(text).forEach { m ->
-            val label = m.groupValues[1].lowercase()
-            val rawVal = m.groupValues[2].trim()
+        INLINE_META_LABEL_REGEX.findAll(text).forEach { m ->
+            val label = m.groupValues[1].lowercase().replace(MULTI_WS_REGEX, " ")
+            val valueSlice = m.groupValues[2].split(metaLabelBoundary, limit = 2).firstOrNull().orEmpty().trim()
             if (label.startsWith("fandom")) {
-                fandomHints.append(' ').append(rawVal)
+                fandomHints.append(' ').append(valueSlice)
             }
-            rawVal.split(Regex("""[,;|]+""")).take(5).forEach { part ->
-                val cleaned = part.trim().trim('.', ':', '-')
-                if (cleaned.length in 2..32 && !cleaned.contains("http", true)) {
-                    insideTags.add(cleaned)
+            Ao3AutoTagger.splitMetadataValues(valueSlice).take(20).forEach { cleaned ->
+                insideTags.add(cleaned)
+            }
+        }
+    }
+
+    private fun extractCharacterAndRelationshipTags(
+        sources: List<String>,
+        insideTags: MutableSet<String>,
+        characterTags: MutableSet<String>,
+        relationshipTags: MutableSet<String>,
+    ) {
+        sources.forEach { src ->
+            if (src.isBlank()) return@forEach
+            REL_CHAR_LABEL_REGEX.findAll(src).forEach { m ->
+                val label = m.groupValues[1].lowercase().replace(MULTI_WS_REGEX, " ")
+                val valueSlice = m.groupValues[2].split(metaLabelBoundary, limit = 2).firstOrNull().orEmpty().trim()
+                val items = Ao3AutoTagger.splitMetadataValues(valueSlice).take(20)
+                if (label.startsWith("relationship") || label.startsWith("pairing") || label.startsWith("ship")) {
+                    items.forEach { item ->
+                        relationshipTags.add(item)
+                        insideTags.add(item)
+                        Ao3AutoTagger.extractNamesFromRelationship(item).forEach { characterTags.add(it) }
+                    }
+                } else {
+                    items.forEach { item ->
+                        characterTags.add(item)
+                        insideTags.add(item)
+                    }
                 }
             }
         }
     }
 
     private fun cleanXmlText(raw: String): String =
-        Html.fromHtml(raw, Html.FROM_HTML_MODE_LEGACY).toString().replace(Regex("""\s+"""), " ").trim()
+        Html.fromHtml(raw, Html.FROM_HTML_MODE_LEGACY).toString().replace(MULTI_WS_REGEX, " ").trim()
 
     private fun collectDeviceBookFiles(root: File): List<File> {
         val found = mutableListOf<File>()
@@ -306,9 +385,24 @@ object DeviceLibraryScanner {
         return found
     }
 
+    fun formatFolderDisplayName(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) return "Folder"
+        return if (trimmed.startsWith("/")) {
+            val root = runCatching { Environment.getExternalStorageDirectory().absolutePath }.getOrDefault("/storage/emulated/0")
+            val rel = if (trimmed == root) "Internal Storage" else trimmed.removePrefix("$root/").removePrefix("/")
+            rel.ifBlank { trimmed }
+        } else {
+            runCatching {
+                Uri.parse(trimmed).lastPathSegment?.substringAfterLast(':').orEmpty()
+            }.getOrDefault(trimmed).ifBlank { trimmed }
+        }
+    }
+
     /**
-     * Ultra-fast zero-copy scan scoped to user-selected SAF folders.
-     * Indexes only file references (title, size, original URI) so importing takes milliseconds.
+     * Ultra-fast zero-copy scan scoped to user-selected folders (supports BOTH direct
+     * filesystem folder paths from Lumina's internal folder picker AND SAF content:// URIs).
+     * Indexes only file references (title, size, original path/URI) so importing takes milliseconds.
      * Chapters load lazily when opened, and tags are analyzed silently in the background later.
      */
     suspend fun scanCustomFolders(
@@ -324,11 +418,42 @@ object DeviceLibraryScanner {
         val existingByPath = existingBooks.filter { it.filePath.isNotBlank() }.associateBy { it.filePath }
         var added = 0
 
-        data class FoundDoc(val uri: Uri, val name: String, val size: Long, val lastMod: Long)
+        data class FoundDoc(val pathOrUri: String, val name: String, val size: Long, val lastMod: Long)
         val foundDocs = mutableListOf<FoundDoc>()
+        val skipDirs = setOf(".thumbnails", ".trash", "cache", "code_cache")
+
+        fun walkDirectDir(dir: File, depth: Int) {
+            if (depth > 8 || foundDocs.size >= 2000) return
+            val children = runCatching { dir.listFiles() }.getOrNull() ?: return
+            for (child in children) {
+                if (foundDocs.size >= 2000) break
+                val name = child.name
+                if (name.startsWith('.')) continue
+                if (child.isDirectory) {
+                    if (name.lowercase() in skipDirs) continue
+                    if (name.lowercase() in setOf("data", "obb") && dir.name.equals("Android", ignoreCase = true)) continue
+                    walkDirectDir(child, depth + 1)
+                } else {
+                    val lower = name.lowercase()
+                    if (lower.endsWith(".epub") || lower.endsWith(".pdf")) {
+                        val size = child.length()
+                        if (size > 0L) {
+                            foundDocs.add(
+                                FoundDoc(
+                                    pathOrUri = child.absolutePath,
+                                    name = name,
+                                    size = size,
+                                    lastMod = child.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
 
         fun walkTree(treeUri: Uri, parentDocId: String, depth: Int) {
-            if (depth > 6 || foundDocs.size >= 1000) return
+            if (depth > 6 || foundDocs.size >= 2000) return
             val childrenUri = runCatching {
                 DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
             }.getOrNull() ?: return
@@ -353,7 +478,7 @@ object DeviceLibraryScanner {
                             val lower = name.lowercase()
                             if (lower.endsWith(".epub") || lower.endsWith(".pdf")) {
                                 val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                                foundDocs.add(FoundDoc(docUri, name, size, mod))
+                                foundDocs.add(FoundDoc(docUri.toString(), name, size, mod))
                             }
                         }
                     }
@@ -363,13 +488,26 @@ object DeviceLibraryScanner {
 
         onProgress("Finding books in ${folderUriStrings.size} folder(s)…")
         folderUriStrings.forEach { raw ->
-            val treeUri = runCatching { Uri.parse(raw) }.getOrNull() ?: return@forEach
-            val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: return@forEach
-            walkTree(treeUri, rootDocId, 0)
+            val trimmed = raw.trim()
+            if (trimmed.startsWith("/")) {
+                val dir = File(trimmed)
+                if (dir.exists() && dir.isDirectory) {
+                    onProgress("Scanning ${formatFolderDisplayName(trimmed)}…")
+                    walkDirectDir(dir, 0)
+                }
+            } else {
+                val treeUri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return@forEach
+                val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: return@forEach
+                walkTree(treeUri, rootDocId, 0)
+            }
         }
 
+        val yieldEvery = AdaptiveResourceGovernor.evaluate(context).scannerYieldInterval
         foundDocs.forEachIndexed { idx, doc ->
-            val uriStr = doc.uri.toString()
+            if (idx > 0 && idx % yieldEvery == 0) {
+                kotlinx.coroutines.yield()
+            }
+            val uriStr = doc.pathOrUri
             if (existingByPath.containsKey(uriStr)) return@forEachIndexed
             val quickHash = EpubEngine.computeSha256("${doc.name}|${doc.size}")
             if (existingByHash.containsKey(quickHash)) return@forEachIndexed
@@ -427,7 +565,11 @@ object DeviceLibraryScanner {
         val existingByHash = existingBooks.filter { it.contentHash.isNotBlank() }.associateBy { it.contentHash }
 
         var newlyAdded = 0
+        val yieldEvery = AdaptiveResourceGovernor.evaluate(context).scannerYieldInterval
         files.forEachIndexed { idx, file ->
+            if (idx > 0 && idx % yieldEvery == 0) {
+                kotlinx.coroutines.yield()
+            }
             val path = file.absolutePath
             if (existingByPath.containsKey(path)) return@forEachIndexed
             val fileSize = file.length()
@@ -517,13 +659,16 @@ object DeviceLibraryScanner {
                 bookId = book.id,
                 chapterIndex = 0,
                 title = analysis.title,
-                content = analysis.description,
+                content = buildString {
+                    if (analysis.description.isNotBlank()) appendLine(analysis.description)
+                    if (analysis.frontSample.isNotBlank()) appendLine(analysis.frontSample)
+                }.trim(),
                 wordCount = analysis.wordCount
             )
         )
         val mergedInside = buildTagString(
             existing = book.tags,
-            insideTags = analysis.insideTags,
+            insideTags = analysis.relationshipTags + analysis.characterTags + analysis.insideTags,
             fandomTags = analysis.fandomTags,
             formatTag = "EPUB"
         )
@@ -536,7 +681,14 @@ object DeviceLibraryScanner {
             totalChapters = if (book.totalChapters <= 0 && analysis.chapterCount > 0) analysis.chapterCount else book.totalChapters
         )
         val ao3Tags = Ao3AutoTagger.analyzeAndTag(candidateBook, sampleChapter).allTags
-        val finalTags = ao3Tags.joinToString(", ").ifBlank { mergedInside }
+        val preserved = linkedMapOf<String, String>()
+        listOf(book.tags, mergedInside, ao3Tags.joinToString(", "))
+            .flatMap { Ao3AutoTagger.splitMetadataValues(it) }
+            .forEach { tag ->
+                val key = tag.lowercase()
+                if (!preserved.containsKey(key)) preserved[key] = tag
+            }
+        val finalTags = preserved.values.joinToString(", ").ifBlank { mergedInside }
         repository.updateBook(candidateBook.copy(tags = finalTags))
         true
     }
@@ -559,23 +711,20 @@ object DeviceLibraryScanner {
                     when {
                         name.endsWith(".opf") -> {
                             val opf = readBoundedString(zis, 128 * 1024)
-                            Regex("""<dc:title[^>]*>([\s\S]*?)</dc:title>""", RegexOption.IGNORE_CASE)
+                            OPF_TITLE_REGEX
                                 .find(opf)?.groupValues?.get(1)?.let { cleanXmlText(it) }
                                 ?.takeIf { it.isNotBlank() }?.let { title = it }
-                            Regex("""<dc:creator[^>]*>([\s\S]*?)</dc:creator>""", RegexOption.IGNORE_CASE)
+                            OPF_CREATOR_REGEX
                                 .find(opf)?.groupValues?.get(1)?.let { cleanXmlText(it) }
                                 ?.takeIf { it.isNotBlank() }?.let { author = it }
-                            Regex("""<dc:description[^>]*>([\s\S]*?)</dc:description>""", RegexOption.IGNORE_CASE)
+                            OPF_DESC_REGEX
                                 .find(opf)?.groupValues?.get(1)?.let { cleanXmlText(it) }
                                 ?.let { description = it.take(600) }
-                            Regex("""<dc:subject[^>]*>([\s\S]*?)</dc:subject>""", RegexOption.IGNORE_CASE)
+                            OPF_SUBJECT_REGEX
                                 .findAll(opf).forEach { m ->
-                                    cleanXmlText(m.groupValues[1]).split(Regex("""[,;|/]+""")).forEach { piece ->
-                                        val clean = piece.trim()
-                                        if (clean.length in 2..36 && !clean.equals("unknown", true)) {
-                                            insideTags.add(clean)
-                                            fandomHints.append(' ').append(clean)
-                                        }
+                                    Ao3AutoTagger.splitMetadataValues(cleanXmlText(m.groupValues[1])).forEach { clean ->
+                                        insideTags.add(clean)
+                                        fandomHints.append(' ').append(clean)
                                     }
                                 }
                         }
@@ -584,13 +733,13 @@ object DeviceLibraryScanner {
                             chapterCount++
                             val html = readBoundedString(zis, 48 * 1024)
                             val plain = html
-                                .replace(Regex("""<(script|style)[^>]*>[\s\S]*?</\1>""", RegexOption.IGNORE_CASE), " ")
-                                .replace(Regex("""<[^>]+>"""), " ")
-                                .replace(Regex("""\s+"""), " ")
+                                .replace(HTML_SCRIPT_STYLE_REGEX, " ")
+                                .replace(HTML_TAG_REGEX, " ")
+                                .replace(MULTI_WS_REGEX, " ")
                                 .trim()
                             totalWords += plain.split(' ').count { it.isNotBlank() }
-                            if (chapterCount <= 3 && frontSample.length < 9000) {
-                                val slice = plain.take(3200)
+                            if (chapterCount <= 3 && frontSample.length < 10000) {
+                                val slice = plain.take(4000)
                                 frontSample.append(' ').append(slice)
                                 extractInlineMetaTags(slice, insideTags, fandomHints)
                             }
@@ -601,14 +750,32 @@ object DeviceLibraryScanner {
                 entry = zis.nextEntry
             }
         }
+        val characterTags = linkedSetOf<String>()
+        val relationshipTags = linkedSetOf<String>()
+        val frontText = frontSample.toString().take(8000)
+        extractCharacterAndRelationshipTags(
+            sources = listOf(description, frontText),
+            insideTags = insideTags,
+            characterTags = characterTags,
+            relationshipTags = relationshipTags
+        )
+        insideTags.forEach { t ->
+            if (Ao3AutoTagger.isRelationshipTag(t)) {
+                relationshipTags.add(t)
+                Ao3AutoTagger.extractNamesFromRelationship(t).forEach { characterTags.add(it) }
+            }
+        }
         val combinedForFandom = "$title $description $fandomHints ${frontSample.take(4500)}"
         val detectedFandoms = detectFandoms(combinedForFandom)
         return EpubAnalysisResult(
             title = title,
             author = author,
-            description = (description + "\n" + frontSample.take(1500)).trim(),
-            insideTags = insideTags.take(12),
+            description = description.take(600),
+            insideTags = insideTags.take(30),
             fandomTags = detectedFandoms,
+            characterTags = characterTags.take(20),
+            relationshipTags = relationshipTags.take(15),
+            frontSample = frontText,
             wordCount = totalWords,
             chapterCount = chapterCount.coerceAtLeast(1)
         )
@@ -633,11 +800,17 @@ object DeviceLibraryScanner {
         fandomTags: List<String>,
         formatTag: String,
     ): String {
-        val merged = linkedSetOf<String>()
-        existing.split(",").map { it.trim() }.filter { it.isNotBlank() }.forEach { merged.add(it) }
-        fandomTags.forEach { merged.add(it) }
-        insideTags.forEach { merged.add(it) }
-        merged.add(formatTag)
-        return merged.take(14).joinToString(", ")
+        val merged = linkedMapOf<String, String>()
+        fun add(raw: String) {
+            val clean = raw.trim()
+            if (clean.isBlank()) return
+            val key = clean.lowercase()
+            if (!merged.containsKey(key)) merged[key] = clean
+        }
+        Ao3AutoTagger.splitMetadataValues(existing).forEach { add(it) }
+        insideTags.forEach { add(it) }
+        fandomTags.forEach { add(it) }
+        add(formatTag)
+        return merged.values.take(Ao3AutoTagger.MAX_ALL_TAGS).joinToString(", ")
     }
 }

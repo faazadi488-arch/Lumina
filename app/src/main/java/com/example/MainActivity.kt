@@ -17,15 +17,23 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -43,10 +51,9 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -82,7 +89,17 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.ui.LuminaViewModel
 import com.example.ui.browser.BrowserScreen
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
 import com.example.ui.guide.AppGuideDialog
+import com.example.ui.library.InternalFolderPickerDialog
 import com.example.ui.library.LibraryScreen
 import com.example.ui.reader.ReaderScreen
 import com.example.ui.search.SearchScreen
@@ -130,6 +147,11 @@ class MainActivity : ComponentActivity() {
             var hadLockEnabled by remember { mutableStateOf<Boolean?>(null) }
             val lifecycleOwner = LocalLifecycleOwner.current
 
+            LaunchedEffect(settings.resourceMode) {
+                com.example.engine.AdaptiveResourceGovernor.setUserPolicy(settings.resourceMode)
+                com.example.engine.AdaptiveResourceGovernor.evaluate(this@MainActivity, forceRefresh = true)
+            }
+
             LaunchedEffect(settings.flagSecureEnabled) {
                 if (settings.flagSecureEnabled) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -170,7 +192,10 @@ class MainActivity : ComponentActivity() {
                         viewModel = viewModel,
                         volumeEvents = volumeEvents,
                         shortcutEvents = pendingShortcutRoute,
-                        onReaderVisibilityChanged = { isInReader = it }
+                        onReaderVisibilityChanged = { inReader ->
+                            isInReader = inReader
+                            com.example.engine.AdaptiveResourceGovernor.setReaderActive(inReader)
+                        }
                     )
                 }
             }
@@ -231,6 +256,16 @@ class MainActivity : ComponentActivity() {
         }
         return super.onKeyDown(keyCode, event)
     }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        com.example.engine.AdaptiveResourceGovernor.reportMemoryTrim(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            runCatching {
+                coil.Coil.imageLoader(this).memoryCache?.clear()
+            }
+        }
+    }
 }
 
 @Composable
@@ -287,6 +322,7 @@ private fun LuminaApp(
     var showGuideDialog by remember { mutableStateOf(false) }
     var showStoragePermissionDialog by remember { mutableStateOf(false) }
     var showAddMoreFoldersDialog by remember { mutableStateOf(false) }
+    var showStartupInternalFolderPicker by remember { mutableStateOf(false) }
     var checkedFirstRun by remember { mutableStateOf(false) }
     var waitingForAllFilesGrant by remember { mutableStateOf(false) }
 
@@ -320,15 +356,15 @@ private fun LuminaApp(
             if (!s.hasSeenOnboarding) {
                 showGuideDialog = true
             }
-            // Start scanning automatically if storage permission or custom folders are already available
+            // Do NOT auto-index on every launch — users update folders individually from Import
             val hasPerm = DeviceLibraryScanner.hasStoragePermission(context)
             val hasFolders = s.libraryScanFolders.isNotBlank()
-            when {
-                hasPerm || hasFolders -> viewModel.startDeviceStorageScan()
-                Build.VERSION.SDK_INT < Build.VERSION_CODES.R -> {
+            if (!s.hasSeenOnboarding && !hasPerm && !hasFolders) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
                     legacyStoragePermLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+                } else {
+                    showStoragePermissionDialog = true
                 }
-                else -> showStoragePermissionDialog = true
             }
         }
     }
@@ -377,35 +413,65 @@ private fun LuminaApp(
             snackbarHost = { SnackbarHost(snackbarHostState) },
             bottomBar = {
                 if (showNavigation && !useRail) {
-                    Column {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.background)
+                    ) {
                         HorizontalDivider(
-                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
+                            color = MaterialTheme.colorScheme.outlineVariant,
                             thickness = 1.dp
                         )
-                        NavigationBar(
-                            containerColor = MaterialTheme.colorScheme.surface,
-                            tonalElevation = 0.dp
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .heightIn(min = 58.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
                             topDestinations.forEach { dest ->
                                 val selected = currentRoute == dest.route
-                                NavigationBarItem(
-                                    selected = selected,
-                                    onClick = {
-                                        navController.navigate(dest.route) {
-                                            popUpTo("library") { saveState = true }
-                                            launchSingleTop = true
-                                            restoreState = true
+                                val activeColor = MaterialTheme.colorScheme.primary
+                                val inactiveColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 58.dp)
+                                        .clickable {
+                                            navController.navigate(dest.route) {
+                                                popUpTo("library") { saveState = true }
+                                                launchSingleTop = true
+                                                restoreState = true
+                                            }
                                         }
-                                    },
-                                    icon = {
-                                        Icon(
-                                            imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                                            contentDescription = dest.label
-                                        )
-                                    },
-                                    label = { Text(dest.label, maxLines = 1) },
-                                    modifier = Modifier.testTag("nav_${dest.route}")
-                                )
+                                        .testTag("nav_${dest.route}"),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(32.dp)
+                                            .height(2.dp)
+                                            .background(if (selected) activeColor else Color.Transparent)
+                                    )
+                                    Spacer(Modifier.height(8.dp))
+                                    Icon(
+                                        imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                                        contentDescription = dest.label,
+                                        tint = if (selected) activeColor else inactiveColor,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        text = dest.label.uppercase(),
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            letterSpacing = 0.8.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                        ),
+                                        color = if (selected) MaterialTheme.colorScheme.onBackground else inactiveColor,
+                                        maxLines = 1
+                                    )
+                                    Spacer(Modifier.height(8.dp))
+                                }
                             }
                         }
                     }
@@ -418,7 +484,7 @@ private fun LuminaApp(
                     .padding(innerPadding)
             ) {
                 if (showNavigation && useRail) {
-                    NavigationRail(containerColor = MaterialTheme.colorScheme.surface) {
+                    NavigationRail(containerColor = MaterialTheme.colorScheme.background) {
                         topDestinations.forEach { dest ->
                             val selected = currentRoute == dest.route
                             NavigationRailItem(
@@ -436,14 +502,68 @@ private fun LuminaApp(
                                         contentDescription = dest.label
                                     )
                                 },
-                                label = { Text(dest.label) },
+                                label = {
+                                    Text(
+                                        dest.label.uppercase(),
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                },
+                                colors = NavigationRailItemDefaults.colors(
+                                    indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                                    selectedIconColor = MaterialTheme.colorScheme.primary,
+                                    selectedTextColor = MaterialTheme.colorScheme.onBackground
+                                ),
                                 modifier = Modifier.testTag("rail_${dest.route}")
                             )
                         }
                     }
                 }
 
-                Box(modifier = Modifier.weight(1f)) {
+                Box(modifier = Modifier.weight(1f).background(MaterialTheme.colorScheme.background)) {
+                    // Subtle mode-matched cat-face line drawing watermark (hidden in Reader & E-Ink)
+                    val appearance = AppAppearance.fromId(settings.appAppearance)
+                    val catBgRes = when (appearance) {
+                        AppAppearance.DARK, AppAppearance.OLED -> R.drawable.img_bg_cat_dark_1798403242742
+                        AppAppearance.GREY -> R.drawable.img_bg_cat_grey_1798403256081
+                        AppAppearance.LIGHT -> R.drawable.img_bg_cat_light_1798403243985
+                        AppAppearance.EINK -> null
+                    }
+                    val catBgAlpha = when (appearance) {
+                        AppAppearance.DARK -> 0.30f
+                        AppAppearance.OLED -> 0.16f
+                        AppAppearance.GREY -> 0.32f
+                        AppAppearance.LIGHT -> 0.38f
+                        AppAppearance.EINK -> 0f
+                    }
+                    if (showNavigation && catBgRes != null) {
+                        val previewPainter = if (LocalInspectionMode.current) painterResource(catBgRes) else null
+                        AsyncImage(
+                            model = catBgRes,
+                            contentDescription = null,
+                            placeholder = previewPainter,
+                            error = previewPainter,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .alpha(catBgAlpha)
+                        )
+                        // Gentle vertical veil keeps top mastheads & bottom labels crisp
+                        val bg = MaterialTheme.colorScheme.background
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(
+                                    Brush.verticalGradient(
+                                        colorStops = arrayOf(
+                                            0.0f to bg.copy(alpha = 0.65f),
+                                            0.32f to bg.copy(alpha = 0.12f),
+                                            0.78f to bg.copy(alpha = 0.08f),
+                                            1.0f to bg.copy(alpha = 0.45f)
+                                        )
+                                    )
+                                )
+                        )
+                    }
                     NavHost(
                         navController = navController,
                         startDestination = "library"
@@ -579,7 +699,7 @@ private fun LuminaApp(
                     OutlinedButton(
                         onClick = {
                             showStoragePermissionDialog = false
-                            startupFolderPicker.launch(null)
+                            showStartupInternalFolderPicker = true
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) { Text("Pick Specific Folders", maxLines = 1) }
@@ -588,6 +708,19 @@ private fun LuminaApp(
             confirmButton = {
                 TextButton(onClick = { showStoragePermissionDialog = false }) { Text("Not Now") }
             }
+        )
+    }
+
+    // Internal lightweight folder browser for startup setup
+    if (showStartupInternalFolderPicker) {
+        InternalFolderPickerDialog(
+            onDismiss = { showStartupInternalFolderPicker = false },
+            onFolderSelected = { path ->
+                showStartupInternalFolderPicker = false
+                viewModel.addScanFolderPath(path)
+                showAddMoreFoldersDialog = true
+            },
+            onUseSystemPickerFallback = { startupFolderPicker.launch(null) }
         )
     }
 
@@ -615,7 +748,7 @@ private fun LuminaApp(
             dismissButton = {
                 TextButton(onClick = {
                     showAddMoreFoldersDialog = false
-                    startupFolderPicker.launch(null)
+                    showStartupInternalFolderPicker = true
                 }) { Text("Add Another") }
             }
         )

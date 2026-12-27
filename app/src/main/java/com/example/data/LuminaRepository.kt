@@ -2,6 +2,7 @@ package com.example.data
 
 import android.content.Context
 import com.example.engine.Ao3AutoTagger
+import com.example.engine.SharedHttpClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -10,13 +11,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import okhttp3.Credentials
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
-import java.util.concurrent.TimeUnit
 
 class LuminaRepository(
     private val context: Context,
@@ -24,10 +23,7 @@ class LuminaRepository(
     val settingsStore: ReaderSettingsStore,
     val aiRepository: AiRepository,
 ) {
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .build()
+    private val httpClient get() = SharedHttpClient.instance
 
     val books: Flow<List<BookEntity>> = dao.observeAllBooks()
     val collections: Flow<List<CollectionEntity>> = dao.observeCollections()
@@ -60,12 +56,14 @@ class LuminaRepository(
     suspend fun getChapter(bookId: Long, index: Int): ChapterEntity? = dao.getChapter(bookId, index)
     suspend fun getEnabledPronunciationRules(): List<PronunciationRuleEntity> = dao.getEnabledPronunciationRules()
 
-    suspend fun searchAcrossBooks(query: String): List<Pair<BookEntity, ChapterEntity>> {
-        if (query.isBlank()) return emptyList()
-        val chapters = dao.searchAcrossChapters(query.trim())
-        val booksMap = dao.getAllBooksOnce().associateBy { it.id }
-        return chapters.mapNotNull { ch -> booksMap[ch.bookId]?.let { it to ch } }
-    }
+    suspend fun searchAcrossBooks(query: String): List<Pair<BookEntity, ChapterEntity>> =
+        withContext(Dispatchers.IO) {
+            if (query.isBlank()) return@withContext emptyList()
+            val chapters = runCatching { dao.searchAcrossChapters(query.trim()) }.getOrDefault(emptyList())
+            if (chapters.isEmpty()) return@withContext emptyList()
+            val booksMap = dao.getAllBooksOnce().associateBy { it.id }
+            chapters.mapNotNull { ch -> booksMap[ch.bookId]?.let { it to ch } }
+        }
 
     /**
      * Ultra-fast zero-copy insert for referenced books on device storage or SAF folders.
@@ -142,6 +140,10 @@ class LuminaRepository(
         dao.updateReadingProgress(bookId, chapterIndex, paragraphIndex, wordIndex, System.currentTimeMillis())
     }
 
+    suspend fun clearRecentRead(bookId: Long) {
+        dao.clearRecentRead(bookId)
+    }
+
     suspend fun recordReadingDelta(seconds: Long, pages: Int, words: Int) {
         val dateKey = LocalDate.now().toString()
         val prev = dao.getStatForDate(dateKey)
@@ -155,9 +157,14 @@ class LuminaRepository(
         )
     }
 
+    suspend fun getHighlightsOnce(bookId: Long): List<HighlightEntity> = dao.getHighlightsOnce(bookId)
+    suspend fun getGlossaryOnce(bookId: Long): List<GlossaryEntryEntity> = dao.getGlossaryOnce(bookId)
+
     suspend fun updateBook(book: BookEntity) = dao.updateBook(book)
     suspend fun deleteBook(book: BookEntity) {
         dao.deleteChaptersForBook(book.id)
+        dao.deleteHighlightsForBook(book.id)
+        dao.deleteGlossaryForBook(book.id)
         dao.deleteBook(book)
     }
     suspend fun updateBookTags(bookId: Long, tags: String) = dao.updateBookTags(bookId, tags)
@@ -229,6 +236,7 @@ class LuminaRepository(
     suspend fun buildBackupJson(): String = withContext(Dispatchers.IO) {
         val root = JSONObject()
         root.put("app", "Lumina")
+        root.put("schemaVersion", 2)
         root.put("exportedAt", System.currentTimeMillis())
 
         val booksArr = JSONArray()
@@ -237,15 +245,61 @@ class LuminaRepository(
                 JSONObject()
                     .put("title", b.title)
                     .put("author", b.author)
+                    .put("description", b.description)
                     .put("tags", b.tags)
                     .put("collection", b.collectionName)
                     .put("series", b.seriesName)
                     .put("sourceUrl", b.sourceUrl)
+                    .put("contentHash", b.contentHash)
+                    .put("wordCount", b.wordCount)
+                    .put("totalChapters", b.totalChapters)
                     .put("lastChapterIndex", b.lastChapterIndex)
                     .put("lastParagraphIndex", b.lastParagraphIndex)
+                    .put("lastWordIndex", b.lastWordIndex)
+                    .put("lastReadTimestamp", b.lastReadTimestamp)
+                    .put("isHidden", b.isHidden)
             )
         }
         root.put("books", booksArr)
+
+        val collectionsArr = JSONArray()
+        dao.getAllCollectionsOnce().forEach { c ->
+            collectionsArr.put(
+                JSONObject()
+                    .put("name", c.name)
+                    .put("isLocked", c.isLocked)
+                    .put("sortOrder", c.sortOrder)
+            )
+        }
+        root.put("collections", collectionsArr)
+
+        val highlightsArr = JSONArray()
+        dao.getAllHighlightsOnce().forEach { h ->
+            highlightsArr.put(
+                JSONObject()
+                    .put("bookId", h.bookId)
+                    .put("chapterIndex", h.chapterIndex)
+                    .put("paragraphIndex", h.paragraphIndex)
+                    .put("selectedText", h.selectedText)
+                    .put("note", h.note)
+                    .put("colorIndex", h.colorIndex)
+                    .put("isBookmark", h.isBookmark)
+                    .put("createdAt", h.createdAt)
+            )
+        }
+        root.put("highlights", highlightsArr)
+
+        val statsArr = JSONArray()
+        dao.getAllStatsOnce().forEach { s ->
+            statsArr.put(
+                JSONObject()
+                    .put("dateKey", s.dateKey)
+                    .put("readingSeconds", s.readingSeconds)
+                    .put("pagesTurned", s.pagesTurned)
+                    .put("wordsRead", s.wordsRead)
+            )
+        }
+        root.put("readingStats", statsArr)
 
         val rulesArr = JSONArray()
         dao.getAllPronunciationRulesOnce().forEach { r ->
@@ -278,6 +332,83 @@ class LuminaRepository(
         runCatching {
             val root = JSONObject(jsonString)
             var restored = 0
+
+            val collections = root.optJSONArray("collections")
+            if (collections != null) {
+                for (i in 0 until collections.length()) {
+                    val obj = collections.getJSONObject(i)
+                    val name = obj.optString("name").trim()
+                    if (name.isNotBlank()) {
+                        dao.insertCollection(
+                            CollectionEntity(
+                                name = name,
+                                isLocked = obj.optBoolean("isLocked", false),
+                                sortOrder = obj.optInt("sortOrder", i)
+                            )
+                        )
+                        restored++
+                    }
+                }
+            }
+
+            // Merge saved tags & reading progress non-destructively into matching books
+            val books = root.optJSONArray("books")
+            if (books != null) {
+                for (i in 0 until books.length()) {
+                    val obj = books.getJSONObject(i)
+                    val hash = obj.optString("contentHash")
+                    val title = obj.optString("title").trim()
+                    val author = obj.optString("author").trim()
+                    val existing = (if (hash.isNotBlank()) dao.findBookByHash(hash) else null)
+                        ?: (if (title.isNotBlank()) dao.findBookByTitleAuthor(title, author) else null)
+                    if (existing != null) {
+                        val mergedTagMap = linkedMapOf<String, String>()
+                        listOf(existing.tags, obj.optString("tags"))
+                            .flatMap { Ao3AutoTagger.splitMetadataValues(it) }
+                            .forEach { t ->
+                                val k = t.lowercase()
+                                if (!mergedTagMap.containsKey(k)) mergedTagMap[k] = t
+                            }
+                        val backupTs = obj.optLong("lastReadTimestamp", 0L)
+                        val useBackupProgress = backupTs > existing.lastReadTimestamp
+                        dao.updateBook(
+                            existing.copy(
+                                tags = mergedTagMap.values.joinToString(", ").ifBlank { existing.tags },
+                                description = existing.description.ifBlank { obj.optString("description") },
+                                seriesName = existing.seriesName.ifBlank { obj.optString("series") },
+                                collectionName = existing.collectionName.ifBlank { obj.optString("collection", "Library") },
+                                lastChapterIndex = if (useBackupProgress) obj.optInt("lastChapterIndex", existing.lastChapterIndex) else existing.lastChapterIndex,
+                                lastParagraphIndex = if (useBackupProgress) obj.optInt("lastParagraphIndex", existing.lastParagraphIndex) else existing.lastParagraphIndex,
+                                lastWordIndex = if (useBackupProgress) obj.optInt("lastWordIndex", existing.lastWordIndex) else existing.lastWordIndex,
+                                lastReadTimestamp = maxOf(existing.lastReadTimestamp, backupTs),
+                                isHidden = existing.isHidden || obj.optBoolean("isHidden", false)
+                            )
+                        )
+                        restored++
+                    }
+                }
+            }
+
+            val stats = root.optJSONArray("readingStats")
+            if (stats != null) {
+                for (i in 0 until stats.length()) {
+                    val obj = stats.getJSONObject(i)
+                    val key = obj.optString("dateKey")
+                    if (key.isNotBlank()) {
+                        val prev = dao.getStatForDate(key)
+                        dao.upsertStat(
+                            ReadingStatEntity(
+                                dateKey = key,
+                                readingSeconds = maxOf(prev?.readingSeconds ?: 0L, obj.optLong("readingSeconds", 0L)),
+                                pagesTurned = maxOf(prev?.pagesTurned ?: 0, obj.optInt("pagesTurned", 0)),
+                                wordsRead = maxOf(prev?.wordsRead ?: 0, obj.optInt("wordsRead", 0)),
+                            )
+                        )
+                        restored++
+                    }
+                }
+            }
+
             val rules = root.optJSONArray("pronunciationRules")
             if (rules != null) {
                 for (i in 0 until rules.length()) {

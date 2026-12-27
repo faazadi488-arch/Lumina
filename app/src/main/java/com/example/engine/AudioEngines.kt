@@ -22,6 +22,14 @@ import java.util.Locale
 import kotlin.math.sin
 import kotlin.random.Random
 
+private val NON_WHITESPACE_REGEX = Regex("""\S+""")
+
+private data class CompiledPronunciationRule(
+    val pattern: String,
+    val replacement: String,
+    val regex: Regex?,
+)
+
 data class TtsUiState(
     val isReady: Boolean = false,
     val isPlaying: Boolean = false,
@@ -52,7 +60,7 @@ class GlowingTtsEngine(
 ) {
     private var tts: TextToSpeech? = null
     private var paragraphs: List<String> = emptyList()
-    private var rules: List<PronunciationRuleEntity> = emptyList()
+    private var compiledRules: List<CompiledPronunciationRule> = emptyList()
 
     private val _state = MutableStateFlow(TtsUiState())
     val state: StateFlow<TtsUiState> = _state.asStateFlow()
@@ -145,9 +153,21 @@ class GlowingTtsEngine(
         this.autoSkipClutter = autoSkipClutter
         this.autoRewindSeconds = autoRewindSeconds
         this.densityAdjust = densityAdjust
-        this.rules = pronunciationRules
+        this.compiledRules = pronunciationRules
+            .asSequence()
+            .filter { it.isEnabled && it.pattern.isNotBlank() }
+            .map { r ->
+                CompiledPronunciationRule(
+                    pattern = r.pattern,
+                    replacement = r.replacement,
+                    regex = if (r.isRegex) runCatching { Regex(r.pattern, RegexOption.IGNORE_CASE) }.getOrNull() else null
+                )
+            }
+            .toList()
         this.autoNextChapter = autoNextChapter
-        _state.value = _state.value.copy(speed = this.baseSpeed)
+        if (_state.value.speed != this.baseSpeed) {
+            _state.value = _state.value.copy(speed = this.baseSpeed)
+        }
     }
 
     fun loadParagraphs(list: List<String>, startIndex: Int = 0, chapterIndex: Int = _state.value.chapterIndex) {
@@ -275,15 +295,34 @@ class GlowingTtsEngine(
     }
 
     private fun applyPronunciationRules(text: String): String {
+        if (compiledRules.isEmpty()) return text
         var out = text
-        rules.filter { it.isEnabled }.forEach { rule ->
-            out = if (rule.isRegex) {
-                runCatching { out.replace(Regex(rule.pattern, RegexOption.IGNORE_CASE), rule.replacement) }.getOrDefault(out)
+        compiledRules.forEach { rule ->
+            out = if (rule.regex != null) {
+                out.replace(rule.regex, rule.replacement)
             } else {
                 out.replace(rule.pattern, rule.replacement, ignoreCase = true)
             }
         }
         return out
+    }
+
+    private fun computeAverageWordLength(text: String): Double {
+        var totalChars = 0
+        var wordCount = 0
+        var inWord = false
+        for (i in 0 until text.length) {
+            if (!text[i].isWhitespace()) {
+                totalChars++
+                if (!inWord) {
+                    inWord = true
+                    wordCount++
+                }
+            } else {
+                inWord = false
+            }
+        }
+        return if (wordCount == 0) 4.5 else totalChars.toDouble() / wordCount
     }
 
     private fun speakParagraph(index: Int) {
@@ -301,8 +340,8 @@ class GlowingTtsEngine(
         val isDialogue = raw.contains('"') || raw.contains('“')
         val spoken = applyPronunciationRules(raw)
 
-        // Adaptive speed based on sentence density
-        val avgWordLen = raw.split(Regex("\\s+")).filter { it.isNotBlank() }.map { it.length }.average().takeIf { !it.isNaN() } ?: 4.5
+        // Adaptive speed based on sentence density (zero-allocation word scan)
+        val avgWordLen = if (densityAdjust) computeAverageWordLength(raw) else 4.5
         val effectiveSpeed = if (densityAdjust) {
             when {
                 isDialogue -> (baseSpeed * 0.94f).coerceIn(0.5f, 3.0f)
@@ -342,7 +381,7 @@ class GlowingTtsEngine(
     }
 
     private fun startWordGlowFallback(pIdx: Int, text: String, speed: Float, token: Int) {
-        val wordMatches = Regex("""\S+""").findAll(text).toList()
+        val wordMatches = NON_WHITESPACE_REGEX.findAll(text).toList()
         if (wordMatches.isEmpty()) return
         fallbackJob = scope.launch {
             // Brief grace period to let hardware onRangeStart take over if available

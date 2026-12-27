@@ -11,14 +11,14 @@ import androidx.compose.ui.unit.dp
 
 private val LuminaDarkColorScheme = darkColorScheme(
     primary = AmberGlow,
-    onPrimary = Color(0xFF241700),
+    onPrimary = Color(0xFFFFF8F5),
     primaryContainer = AmberContainer,
-    onPrimaryContainer = Color(0xFFFFDFAA),
+    onPrimaryContainer = Color(0xFFF6C6B9),
     secondary = SageAccent,
-    onSecondary = Color(0xFF0A261B),
-    secondaryContainer = Color(0xFF1A3A2E),
-    onSecondaryContainer = Color(0xFFC5EBD9),
-    tertiary = Color(0xFF83B9E8),
+    onSecondary = Color(0xFF221A0B),
+    secondaryContainer = Color(0xFF2F281C),
+    onSecondaryContainer = Color(0xFFEBD7B0),
+    tertiary = Color(0xFF7FA886),
     background = InkVoid,
     onBackground = ParchmentText,
     surface = InkSurface,
@@ -26,21 +26,21 @@ private val LuminaDarkColorScheme = darkColorScheme(
     surfaceVariant = InkElevated,
     onSurfaceVariant = ParchmentMuted,
     outline = InkBorder,
-    outlineVariant = Color(0xFF232838),
+    outlineVariant = Color(0xFF292622),
     error = CoralAlert,
-    onError = Color(0xFF3A0B0B)
+    onError = Color(0xFF330C08)
 )
 
 private val LuminaLightColorScheme = lightColorScheme(
     primary = BurntAmber,
-    onPrimary = Color.White,
+    onPrimary = Color(0xFFFFFAF7),
     primaryContainer = AmberSoftLight,
-    onPrimaryContainer = Color(0xFF3B1B00),
+    onPrimaryContainer = Color(0xFF47160B),
     secondary = ForestAccent,
     onSecondary = Color.White,
-    secondaryContainer = Color(0xFFD5E9E0),
-    onSecondaryContainer = Color(0xFF0C2D23),
-    tertiary = Color(0xFF3C6382),
+    secondaryContainer = Color(0xFFD9E4DE),
+    onSecondaryContainer = Color(0xFF102B20),
+    tertiary = Color(0xFF6B5A3E),
     background = PaperLight,
     onBackground = CharcoalInk,
     surface = PaperSurface,
@@ -48,17 +48,18 @@ private val LuminaLightColorScheme = lightColorScheme(
     surfaceVariant = PaperElevated,
     onSurfaceVariant = CharcoalMuted,
     outline = PaperBorder,
-    outlineVariant = Color(0xFFE7E0D3),
-    error = Color(0xFFB43B3B),
+    outlineVariant = Color(0xFFDFD8CA),
+    error = Color(0xFFA23026),
     onError = Color.White
 )
 
+// Crisp print-inspired architectural shapes (no puffy bubble corners)
 private val LuminaShapes = Shapes(
-    extraSmall = RoundedCornerShape(6.dp),
-    small = RoundedCornerShape(10.dp),
-    medium = RoundedCornerShape(16.dp),
-    large = RoundedCornerShape(22.dp),
-    extraLarge = RoundedCornerShape(28.dp)
+    extraSmall = RoundedCornerShape(2.dp),
+    small = RoundedCornerShape(4.dp),
+    medium = RoundedCornerShape(6.dp),
+    large = RoundedCornerShape(8.dp),
+    extraLarge = RoundedCornerShape(12.dp)
 )
 
 enum class AppAppearance(val id: String, val label: String) {
@@ -76,32 +77,32 @@ enum class AppAppearance(val id: String, val label: String) {
 val LocalIsEInkMode = androidx.compose.runtime.compositionLocalOf { false }
 
 private val LuminaOledColorScheme = darkColorScheme(
-    primary = AmberGlow,
-    onPrimary = Color(0xFF241700),
-    primaryContainer = Color(0xFF2E220D),
-    onPrimaryContainer = Color(0xFFFFDFAA),
+    primary = Color(0xFFDC6D53),
+    onPrimary = Color(0xFF1A0704),
+    primaryContainer = Color(0xFF2A1612),
+    onPrimaryContainer = Color(0xFFF6C6B9),
     secondary = SageAccent,
-    onSecondary = Color(0xFF0A261B),
-    secondaryContainer = Color(0xFF132920),
-    onSecondaryContainer = Color(0xFFC5EBD9),
-    tertiary = Color(0xFF83B9E8),
-    background = Color(0xFF000000),
-    onBackground = Color(0xFFEBE4D6),
-    surface = Color(0xFF0A0B0F),
-    onSurface = Color(0xFFEBE4D6),
-    surfaceVariant = Color(0xFF14161D),
-    onSurfaceVariant = Color(0xFF9EA4B3),
-    outline = Color(0xFF2A2E3A),
-    outlineVariant = Color(0xFF1B1E28),
+    onSecondary = Color(0xFF1F170A),
+    secondaryContainer = Color(0xFF221D13),
+    onSecondaryContainer = Color(0xFFE7D3AD),
+    tertiary = Color(0xFF7FA886),
+    background = OledBlack,
+    onBackground = OledInk,
+    surface = OledSurface,
+    onSurface = OledInk,
+    surfaceVariant = Color(0xFF171513),
+    onSurfaceVariant = Color(0xFF9C958B),
+    outline = Color(0xFF2B2824),
+    outlineVariant = Color(0xFF1E1C19),
     error = CoralAlert,
-    onError = Color(0xFF3A0B0B)
+    onError = Color(0xFF330C08)
 )
 
 // High-contrast monochrome E-Ink mode for crisp daylight reading & low-refresh displays
 private val LuminaEInkColorScheme = lightColorScheme(
     primary = Color(0xFF111111),
     onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFE6E6E6),
+    primaryContainer = Color(0xFFE8E8E8),
     onPrimaryContainer = Color(0xFF000000),
     secondary = Color(0xFF333333),
     onSecondary = Color(0xFFFFFFFF),
@@ -112,35 +113,35 @@ private val LuminaEInkColorScheme = lightColorScheme(
     onBackground = Color(0xFF000000),
     surface = Color(0xFFFAFAFA),
     onSurface = Color(0xFF000000),
-    surfaceVariant = Color(0xFFF0F0F0),
+    surfaceVariant = Color(0xFFF1F1F1),
     onSurfaceVariant = Color(0xFF2E2E2E),
     outline = Color(0xFF1A1A1A),
-    outlineVariant = Color(0xFFCCCCCC),
+    outlineVariant = Color(0xFFC8C8C8),
     error = Color(0xFF000000),
     onError = Color(0xFFFFFFFF)
 )
 
-// Calm matte charcoal-grey mode for zero-glare reading everywhere in the app
+// Matte Slate Linen grey mode for calm, glare-free reading across the app
 private val LuminaGreyColorScheme = darkColorScheme(
-    primary = Color(0xFFE5B15E),
-    onPrimary = Color(0xFF211706),
-    primaryContainer = Color(0xFF3E3526),
-    onPrimaryContainer = Color(0xFFF6DEB4),
-    secondary = Color(0xFF83B8A2),
-    onSecondary = Color(0xFF10241C),
-    secondaryContainer = Color(0xFF2D3A36),
-    onSecondaryContainer = Color(0xFFD0E5DC),
-    tertiary = Color(0xFF94B4D1),
-    background = Color(0xFF22252B),
-    onBackground = Color(0xFFDCDFE6),
-    surface = Color(0xFF2B2F37),
-    onSurface = Color(0xFFDCDFE6),
-    surfaceVariant = Color(0xFF353A44),
-    onSurfaceVariant = Color(0xFFA7AFBF),
-    outline = Color(0xFF454B58),
-    outlineVariant = Color(0xFF383D48),
-    error = Color(0xFFE08080),
-    onError = Color(0xFF3A0B0B)
+    primary = Color(0xFFD8755C),
+    onPrimary = Color(0xFF210A05),
+    primaryContainer = Color(0xFF3C2822),
+    onPrimaryContainer = Color(0xFFF5CBC0),
+    secondary = Color(0xFFC8A66D),
+    onSecondary = Color(0xFF1E170A),
+    secondaryContainer = Color(0xFF352F23),
+    onSecondaryContainer = Color(0xFFEBDCBF),
+    tertiary = Color(0xFF83AB8E),
+    background = Color(0xFF242320),
+    onBackground = Color(0xFFE4DFD5),
+    surface = Color(0xFF2C2B27),
+    onSurface = Color(0xFFE4DFD5),
+    surfaceVariant = Color(0xFF35332F),
+    onSurfaceVariant = Color(0xFFA8A196),
+    outline = Color(0xFF48443E),
+    outlineVariant = Color(0xFF3A3732),
+    error = Color(0xFFE07A72),
+    onError = Color(0xFF330C08)
 )
 
 @Composable
@@ -182,29 +183,29 @@ enum class ReaderThemePreset(
 ) {
     OBSIDIAN(
         id = "obsidian",
-        label = "Obsidian",
+        label = "Espresso",
         background = InkVoid,
         surface = InkSurface,
         ink = ParchmentText,
         mutedInk = ParchmentMuted,
         accent = AmberGlow,
-        glowFill = Color(0x55F5B041),
-        glowText = Color(0xFFFFF3D4),
+        glowFill = Color(0x50D46046),
+        glowText = Color(0xFFFFF4EE),
         isDark = true,
-        dialogueTint = Color(0xFF91D0EA)
+        dialogueTint = Color(0xFF8EC2DD)
     ),
     GREY(
         id = "grey",
-        label = "Matte Grey",
-        background = Color(0xFF24272E),
-        surface = Color(0xFF2E323B),
-        ink = Color(0xFFDCE0E6),
-        mutedInk = Color(0xFF9DA5B4),
-        accent = Color(0xFFE5B15E),
-        glowFill = Color(0x50E5B15E),
-        glowText = Color(0xFFFFF1D6),
+        label = "Slate Linen",
+        background = Color(0xFF242320),
+        surface = Color(0xFF2C2B27),
+        ink = Color(0xFFE4DFD5),
+        mutedInk = Color(0xFFA49C90),
+        accent = Color(0xFFD8755C),
+        glowFill = Color(0x4AD8755C),
+        glowText = Color(0xFFFFF2ED),
         isDark = true,
-        dialogueTint = Color(0xFF95C8E0)
+        dialogueTint = Color(0xFF93C3D9)
     ),
     OLED(
         id = "oled",
@@ -212,12 +213,12 @@ enum class ReaderThemePreset(
         background = OledBlack,
         surface = OledSurface,
         ink = OledInk,
-        mutedInk = Color(0xFF8C8C96),
-        accent = AmberGlow,
-        glowFill = Color(0x60F5B041),
-        glowText = Color(0xFFFFF6DE),
+        mutedInk = Color(0xFF8C857C),
+        accent = Color(0xFFDC6D53),
+        glowFill = Color(0x55DC6D53),
+        glowText = Color(0xFFFFF5F0),
         isDark = true,
-        dialogueTint = Color(0xFF8CD5B5)
+        dialogueTint = Color(0xFF8DC9A8)
     ),
     SEPIA(
         id = "sepia",
@@ -227,23 +228,23 @@ enum class ReaderThemePreset(
         ink = SepiaInk,
         mutedInk = Color(0xFF7A634C),
         accent = SepiaAccent,
-        glowFill = Color(0x55E08E36),
-        glowText = Color(0xFF281709),
+        glowFill = Color(0x489E4226),
+        glowText = Color(0xFF26140A),
         isDark = false,
-        dialogueTint = Color(0xFF265A73)
+        dialogueTint = Color(0xFF24556E)
     ),
     DAYLIGHT(
         id = "daylight",
-        label = "Paper",
+        label = "Cotton Rag",
         background = PaperLight,
         surface = PaperSurface,
         ink = CharcoalInk,
         mutedInk = CharcoalMuted,
-        accent = ForestAccent,
-        glowFill = Color(0x45E6A635),
-        glowText = Color(0xFF1F1600),
+        accent = BurntAmber,
+        glowFill = Color(0x3DB03E27),
+        glowText = Color(0xFF241008),
         isDark = false,
-        dialogueTint = Color(0xFF25596B)
+        dialogueTint = Color(0xFF245568)
     ),
     EINK(
         id = "eink",
@@ -253,7 +254,7 @@ enum class ReaderThemePreset(
         ink = EInkInk,
         mutedInk = Color(0xFF53695B),
         accent = EInkAccent,
-        glowFill = Color(0x453C8E71),
+        glowFill = Color(0x40254D3E),
         glowText = Color(0xFF0A241A),
         isDark = false,
         dialogueTint = Color(0xFF5B3F6E)

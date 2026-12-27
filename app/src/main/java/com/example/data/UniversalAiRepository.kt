@@ -1,9 +1,9 @@
 package com.example.data
 
+import com.example.engine.SharedHttpClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
@@ -44,10 +44,11 @@ class UniversalAiRepository(
     private val settingsProvider: () -> ReaderSettings,
 ) : AiRepository {
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(35, TimeUnit.SECONDS)
-        .build()
+    private val client by lazy {
+        SharedHttpClient.instance.newBuilder()
+            .readTimeout(35, TimeUnit.SECONDS)
+            .build()
+    }
 
     override val isLiveAiEnabled: Boolean
         get() {
