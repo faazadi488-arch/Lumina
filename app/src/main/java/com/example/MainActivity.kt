@@ -1,26 +1,41 @@
 package com.example
 
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.AutoStories
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -30,10 +45,16 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import com.example.engine.DeviceLibraryScanner
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -197,9 +218,37 @@ private fun LuminaApp(
     val scraperProgress by viewModel.scraperProgressText.collectAsStateWithLifecycle()
     val unlockedHidden by viewModel.unlockedHiddenShelf.collectAsStateWithLifecycle()
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
+    val errorReport by viewModel.errorDialog.collectAsStateWithLifecycle()
     val loadedSettings by viewModel.settingsStore.settingsFlow.collectAsStateWithLifecycle(initialValue = null)
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var showGuideDialog by remember { mutableStateOf(false) }
+    var showStoragePermissionDialog by remember { mutableStateOf(false) }
     var checkedFirstRun by remember { mutableStateOf(false) }
+    var waitingForAllFilesGrant by remember { mutableStateOf(false) }
+
+    val legacyStoragePermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.startDeviceStorageScan(forceFullDevice = true)
+        }
+    }
+
+    val startupFolderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            viewModel.addScanFolderUri(uri)
+            viewModel.startDeviceStorageScan()
+        }
+    }
 
     LaunchedEffect(loadedSettings) {
         val s = loadedSettings ?: return@LaunchedEffect
@@ -208,7 +257,30 @@ private fun LuminaApp(
             if (!s.hasSeenOnboarding) {
                 showGuideDialog = true
             }
+            // Start scanning automatically if storage permission or custom folders are already available
+            val hasPerm = DeviceLibraryScanner.hasStoragePermission(context)
+            val hasFolders = s.libraryScanFolders.isNotBlank()
+            when {
+                hasPerm || hasFolders -> viewModel.startDeviceStorageScan()
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.R -> {
+                    legacyStoragePermLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+                }
+                else -> showStoragePermissionDialog = true
+            }
         }
+    }
+
+    DisposableEffect(lifecycleOwner, waitingForAllFilesGrant) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && waitingForAllFilesGrant) {
+                waitingForAllFilesGrant = false
+                if (DeviceLibraryScanner.hasStoragePermission(context)) {
+                    viewModel.startDeviceStorageScan(forceFullDevice = true)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -305,7 +377,11 @@ private fun LuminaApp(
                                         launchSingleTop = true
                                     }
                                 },
-                                onOpenGuide = { showGuideDialog = true }
+                                onOpenGuide = { showGuideDialog = true },
+                                onOpenApiKeys = {
+                                    viewModel.queueOpenStudioTab(3)
+                                    navController.navigate("studio") { launchSingleTop = true }
+                                }
                             )
                         }
                         composable("browser") {
@@ -336,7 +412,8 @@ private fun LuminaApp(
                                 scraperProgressText = scraperProgress,
                                 settings = settings,
                                 viewModel = viewModel,
-                                onOpenGuide = { showGuideDialog = true }
+                                onOpenGuide = { showGuideDialog = true },
+                                onOpenBook = { bookId -> navController.navigate("reader/$bookId") }
                             )
                         }
                         composable(
@@ -369,6 +446,84 @@ private fun LuminaApp(
             onDismiss = {
                 showGuideDialog = false
                 if (isFirstRun) viewModel.markOnboardingSeen()
+            }
+        )
+    }
+
+    // Startup Storage Permission Prompt (Android 11+ All Files Access or Fast Folder Picker)
+    if (showStoragePermissionDialog && !showGuideDialog) {
+        AlertDialog(
+            onDismissRequest = { showStoragePermissionDialog = false },
+            title = { Text("Scan Device for Books") },
+            text = {
+                Text(
+                    "Allow Lumina to find all EPUB and PDF files on your device and automatically analyze & tag them in the background—or pick specific book folders for faster scanning.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showStoragePermissionDialog = false
+                    waitingForAllFilesGrant = true
+                    runCatching {
+                        context.startActivity(DeviceLibraryScanner.buildAllFilesAccessIntent(context))
+                    }.onFailure {
+                        viewModel.showToast("Could not open storage permission settings")
+                    }
+                }) { Text("Allow Storage") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        showStoragePermissionDialog = false
+                        startupFolderPicker.launch(null)
+                    }) { Text("Pick Folders") }
+                    TextButton(onClick = { showStoragePermissionDialog = false }) { Text("Not Now") }
+                }
+            }
+        )
+    }
+
+    // Global Detailed Error Explanation Dialog
+    errorReport?.let { report ->
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissError() },
+            icon = { Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+            title = { Text(report.title) },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("Why this happened", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.error)
+                    Text(report.reason, style = MaterialTheme.typography.bodyMedium)
+                    Text("What to try next", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
+                    Text(report.suggestion, style = MaterialTheme.typography.bodySmall)
+                    if (report.details.isNotBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                report.details,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                modifier = Modifier.padding(8.dp)
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { viewModel.dismissError() }) { Text("OK") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    val fullText = "${report.title}\nWhy: ${report.reason}\nTry: ${report.suggestion}\n${report.details}"
+                    cm?.setPrimaryClip(ClipData.newPlainText("Lumina Error Details", fullText))
+                    viewModel.showToast("Error details copied")
+                }) { Text("Copy Details") }
             }
         )
     }

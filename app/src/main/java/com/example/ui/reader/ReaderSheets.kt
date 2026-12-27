@@ -196,6 +196,9 @@ fun DisplaySettingsSheetContent(
         SettingToggleRow("Dual-Page Landscape", "Two side-by-side pages on wide screens", settings.dualPageLandscape) { c ->
             onUpdate { it.copy(dualPageLandscape = c) }
         }
+        SettingToggleRow("Infinite Scroll Between Chapters", "Keep scrolling smoothly right into the next chapter", settings.infiniteChapterScroll) { c ->
+            onUpdate { it.copy(infiniteChapterScroll = c) }
+        }
         SettingToggleRow("Hand Gestures", "Swipe page/chapter, pinch font size, edge dim & brightness, 2-finger play/pause", settings.gesturesEnabled) { c ->
             onUpdate { it.copy(gesturesEnabled = c) }
         }
@@ -281,6 +284,9 @@ fun AudioStudioSheetContent(
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
+        SettingToggleRow("Auto-Advance to Next Chapter", "When a chapter ends, start reading the next one automatically", settings.ttsAutoNextChapter) { c ->
+            onUpdate { it.copy(ttsAutoNextChapter = c) }
+        }
         SettingToggleRow("Glowing Word Highlight", "Luminous amber halo tracks each spoken word", settings.ttsGlowEnabled) { c ->
             onUpdate { it.copy(ttsGlowEnabled = c) }
         }

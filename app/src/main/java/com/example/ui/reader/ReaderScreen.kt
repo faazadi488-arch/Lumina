@@ -63,6 +63,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -85,6 +86,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -140,16 +142,18 @@ fun ReaderScreen(
     val theme = remember(settings.themeId) { ReaderThemePreset.fromId(settings.themeId) }
     val fontOption = remember(settings.fontId) { ReaderFontOption.fromId(settings.fontId) }
     val chapter = readerState.chapters.getOrNull(readerState.currentChapterIndex)
-    val paragraphs = remember(chapter?.content) {
-        chapter?.let { viewModel.splitParagraphs(it.content) } ?: emptyList()
+    val allChapterParagraphs = remember(readerState.chapters) {
+        readerState.chapters.map { viewModel.splitParagraphs(it.content) }
     }
+    val paragraphs = allChapterParagraphs.getOrNull(readerState.currentChapterIndex) ?: emptyList()
 
     var showChrome by remember { mutableStateOf(true) }
     var activeSheet by remember { mutableStateOf(ReaderSheet.NONE) }
     var dimLocked by remember { mutableStateOf(false) }
     var zoomedImagePath by remember { mutableStateOf<String?>(null) }
     var footnotePreview by remember { mutableStateOf<String?>(null) }
-    var selectedParagraphForAction by remember { mutableStateOf<Pair<Int, String>?>(null) }
+    // Triple(chapterIndex, paragraphIndex, text)
+    var selectedParagraphForAction by remember { mutableStateOf<Triple<Int, Int, String>?>(null) }
     var pageIndex by remember(chapter?.id) { mutableIntStateOf(0) }
 
     // Collapsible floating TTS mini-menu state (auto-opens when TTS begins speaking!)
@@ -190,8 +194,122 @@ fun ReaderScreen(
 
     val listState = rememberLazyListState()
     val isPaginated = settings.readingMode != ReadingMode.CONTINUOUS_SCROLL
+    val useInfiniteScroll = !isPaginated && settings.infiniteChapterScroll
     val paragraphsPerPage = 6
     val totalPages = ((paragraphs.size + paragraphsPerPage - 1) / paragraphsPerPage).coerceAtLeast(1)
+
+    // Contiguous loaded chapter range for Infinite Scroll mode
+    var loadedStartChapterIdx by remember(bookId) { mutableIntStateOf(readerState.currentChapterIndex) }
+    var loadedEndChapterIdx by remember(bookId) { mutableIntStateOf(readerState.currentChapterIndex) }
+    var hasInitializedScrollRange by remember(bookId) { mutableStateOf(false) }
+
+    LaunchedEffect(readerState.chapters.size, readerState.currentChapterIndex) {
+        if (readerState.chapters.isEmpty()) return@LaunchedEffect
+        val maxIdx = readerState.chapters.lastIndex
+        val safeCur = readerState.currentChapterIndex.coerceIn(0, maxIdx)
+        if (!hasInitializedScrollRange) {
+            hasInitializedScrollRange = true
+            loadedStartChapterIdx = safeCur
+            loadedEndChapterIdx = safeCur
+        } else if (safeCur !in loadedStartChapterIdx..loadedEndChapterIdx) {
+            // Explicit jump outside currently loaded range (e.g., chapter picker or swipe gesture)
+            loadedStartChapterIdx = safeCur
+            loadedEndChapterIdx = safeCur
+            listState.scrollToItem(0)
+        } else {
+            loadedStartChapterIdx = loadedStartChapterIdx.coerceIn(0, maxIdx)
+            loadedEndChapterIdx = loadedEndChapterIdx.coerceIn(loadedStartChapterIdx, maxIdx)
+        }
+    }
+
+    // Helper: compute flat LazyColumn item index of any (chapterIdx, paragraphIdx) inside loaded range
+    fun flatIndexForParagraph(targetChIdx: Int, targetPIdx: Int): Int? {
+        if (targetChIdx !in loadedStartChapterIdx..loadedEndChapterIdx) return null
+        var cursor = 0
+        for (c in loadedStartChapterIdx..loadedEndChapterIdx) {
+            // Header item for chapter c
+            if (c == targetChIdx) {
+                return cursor + 1 + targetPIdx.coerceAtLeast(0)
+            }
+            val pCount = allChapterParagraphs.getOrNull(c)?.size ?: 0
+            cursor += 1 + pCount + 1 // header + paragraphs + end divider/footer
+        }
+        return null
+    }
+
+    fun flatIndexForChapterHeader(targetChIdx: Int): Int? {
+        if (targetChIdx !in loadedStartChapterIdx..loadedEndChapterIdx) return null
+        var cursor = 0
+        for (c in loadedStartChapterIdx..loadedEndChapterIdx) {
+            if (c == targetChIdx) return cursor
+            val pCount = allChapterParagraphs.getOrNull(c)?.size ?: 0
+            cursor += 1 + pCount + 1
+        }
+        return null
+    }
+
+    // Auto-append next chapter as reader approaches the bottom in Infinite Scroll mode
+    LaunchedEffect(useInfiniteScroll, loadedEndChapterIdx, readerState.chapters.size) {
+        if (!useInfiniteScroll || readerState.chapters.isEmpty()) return@LaunchedEffect
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
+            lastVisible to info.totalItemsCount
+        }.collect { (lastVisible, total) ->
+            if (total > 0 && lastVisible >= total - 5 && loadedEndChapterIdx + 1 < readerState.chapters.size) {
+                loadedEndChapterIdx++
+            }
+        }
+    }
+
+    // Track visible chapter while scrolling infinitely and update header/progress silently
+    LaunchedEffect(useInfiniteScroll, loadedStartChapterIdx, loadedEndChapterIdx, readerState.chapters.size) {
+        if (!useInfiniteScroll || readerState.chapters.isEmpty()) return@LaunchedEffect
+        snapshotFlow {
+            val key = listState.layoutInfo.visibleItemsInfo.firstOrNull()?.key as? String ?: return@snapshotFlow null
+            when {
+                key.startsWith("ch_hdr_") -> key.removePrefix("ch_hdr_").toIntOrNull()
+                key.startsWith("ch_end_") -> key.removePrefix("ch_end_").toIntOrNull()
+                key.startsWith("p_") -> key.removePrefix("p_").substringBefore("_").toIntOrNull()
+                else -> null
+            }
+        }.collect { visibleChIdx ->
+            if (visibleChIdx != null && visibleChIdx in readerState.chapters.indices) {
+                viewModel.syncActiveChapterFromScroll(visibleChIdx)
+            }
+        }
+    }
+
+    // When TTS auto-advances to the next chapter, keep infinite scroll seamless & bring it into view
+    var lastAutoScrolledTtsChapter by remember(bookId) { mutableIntStateOf(-1) }
+    LaunchedEffect(ttsState.chapterIndex, ttsState.isPlaying, useInfiniteScroll) {
+        if (!ttsState.isPlaying) {
+            lastAutoScrolledTtsChapter = ttsState.chapterIndex
+            return@LaunchedEffect
+        }
+        val chIdx = ttsState.chapterIndex
+        if (lastAutoScrolledTtsChapter == -1) {
+            lastAutoScrolledTtsChapter = chIdx
+            return@LaunchedEffect
+        }
+        if (chIdx != lastAutoScrolledTtsChapter) {
+            lastAutoScrolledTtsChapter = chIdx
+            if (useInfiniteScroll && chIdx in readerState.chapters.indices) {
+                if (chIdx == loadedEndChapterIdx + 1) {
+                    loadedEndChapterIdx = chIdx
+                } else if (chIdx !in loadedStartChapterIdx..loadedEndChapterIdx) {
+                    loadedStartChapterIdx = chIdx
+                    loadedEndChapterIdx = chIdx
+                }
+                delay(80L)
+                flatIndexForChapterHeader(chIdx)?.let { idx ->
+                    listState.animateScrollToItem(idx)
+                }
+            } else if (!isPaginated) {
+                listState.scrollToItem(0)
+            }
+        }
+    }
 
     fun turnPageOrChapter(forward: Boolean) {
         if (isPaginated) {
@@ -255,9 +373,14 @@ fun ReaderScreen(
     }
 
     // Keep glowing spoken paragraph visible only when user hasn't scrolled far away
-    val audioParagraphVisible by remember(ttsState.paragraphIndex) {
+    val activeTtsKey = if (useInfiniteScroll) {
+        "p_${ttsState.chapterIndex}_${ttsState.paragraphIndex}"
+    } else {
+        "p_${chapter?.id}_${ttsState.paragraphIndex}"
+    }
+    val audioParagraphVisible by remember(activeTtsKey) {
         derivedStateOf {
-            listState.layoutInfo.visibleItemsInfo.any { it.index == ttsState.paragraphIndex + 1 }
+            listState.layoutInfo.visibleItemsInfo.any { it.key == activeTtsKey }
         }
     }
 
@@ -274,6 +397,9 @@ fun ReaderScreen(
         readerState.highlights
             .filter { it.chapterIndex == readerState.currentChapterIndex }
             .associateBy { it.paragraphIndex }
+    }
+    val highlightsByChapterAndParagraph = remember(readerState.highlights) {
+        readerState.highlights.associateBy { it.chapterIndex to it.paragraphIndex }
     }
 
     BoxWithConstraints(
@@ -421,11 +547,11 @@ fun ReaderScreen(
                                 indentFirstLine = !settings.webNovelSpacing,
                                 glowEnabled = settings.ttsGlowEnabled,
                                 highlightColorIndex = highlightsByParagraph[globalIdx]?.colorIndex,
-                                activeWordStart = if (ttsState.paragraphIndex == globalIdx) ttsState.wordStartChar else -1,
-                                activeWordEnd = if (ttsState.paragraphIndex == globalIdx) ttsState.wordEndChar else -1,
-                                translation = readerState.translationMap[globalIdx],
-                                onTap = { viewModel.ttsEngine.playFrom(globalIdx) },
-                                onLongPress = { selectedParagraphForAction = globalIdx to text },
+                                activeWordStart = if (ttsState.chapterIndex == readerState.currentChapterIndex && ttsState.paragraphIndex == globalIdx) ttsState.wordStartChar else -1,
+                                activeWordEnd = if (ttsState.chapterIndex == readerState.currentChapterIndex && ttsState.paragraphIndex == globalIdx) ttsState.wordEndChar else -1,
+                                translation = readerState.chapterTranslations[readerState.currentChapterIndex to globalIdx] ?: readerState.translationMap[globalIdx],
+                                onTap = { viewModel.playChapterParagraph(readerState.currentChapterIndex, globalIdx) },
+                                onLongPress = { selectedParagraphForAction = Triple(readerState.currentChapterIndex, globalIdx, text) },
                                 onTapImage = { zoomedImagePath = it },
                                 onTapFootnote = { footnotePreview = it },
                             )
@@ -455,11 +581,11 @@ fun ReaderScreen(
                                     indentFirstLine = !settings.webNovelSpacing,
                                     glowEnabled = settings.ttsGlowEnabled,
                                     highlightColorIndex = highlightsByParagraph[globalIdx]?.colorIndex,
-                                    activeWordStart = if (ttsState.paragraphIndex == globalIdx) ttsState.wordStartChar else -1,
-                                    activeWordEnd = if (ttsState.paragraphIndex == globalIdx) ttsState.wordEndChar else -1,
-                                    translation = readerState.translationMap[globalIdx],
-                                    onTap = { viewModel.ttsEngine.playFrom(globalIdx) },
-                                    onLongPress = { selectedParagraphForAction = globalIdx to text },
+                                    activeWordStart = if (ttsState.chapterIndex == readerState.currentChapterIndex && ttsState.paragraphIndex == globalIdx) ttsState.wordStartChar else -1,
+                                    activeWordEnd = if (ttsState.chapterIndex == readerState.currentChapterIndex && ttsState.paragraphIndex == globalIdx) ttsState.wordEndChar else -1,
+                                    translation = readerState.chapterTranslations[readerState.currentChapterIndex to globalIdx] ?: readerState.translationMap[globalIdx],
+                                    onTap = { viewModel.playChapterParagraph(readerState.currentChapterIndex, globalIdx) },
+                                    onLongPress = { selectedParagraphForAction = Triple(readerState.currentChapterIndex, globalIdx, text) },
                                     onTapImage = { zoomedImagePath = it },
                                     onTapFootnote = { footnotePreview = it },
                                 )
@@ -484,113 +610,262 @@ fun ReaderScreen(
                 ),
                 verticalArrangement = Arrangement.spacedBy(if (settings.webNovelSpacing) 16.dp else 6.dp)
             ) {
-                item(key = "chapter_header") {
-                    Column(modifier = Modifier.padding(bottom = 14.dp)) {
-                        if (chapter?.arcLabel?.isNotBlank() == true) {
-                            Text(
-                                chapter.arcLabel.uppercase(),
-                                color = theme.accent,
-                                style = MaterialTheme.typography.labelSmall,
-                            )
-                            Spacer(Modifier.height(4.dp))
-                        }
-                        Text(
-                            chapter?.title.orEmpty(),
-                            color = theme.ink,
-                            fontFamily = fontOption.fontFamily,
-                            fontSize = (settings.fontSizeSp + 8).sp,
-                            fontWeight = FontWeight.Bold,
-                            lineHeight = (settings.fontSizeSp + 14).sp,
-                            modifier = Modifier.combinedClickable(
-                                onClick = { showChrome = !showChrome }
-                            )
-                        )
-                        // "Where Was I?" recap card after days away
-                        AnimatedVisibility(visible = readerState.showWhereWasI) {
-                            Surface(
-                                color = theme.surface,
-                                shape = RoundedCornerShape(14.dp),
+                if (useInfiniteScroll) {
+                    val endIdx = loadedEndChapterIdx.coerceIn(loadedStartChapterIdx, readerState.chapters.lastIndex)
+                    for (chIdx in loadedStartChapterIdx..endIdx) {
+                        val chItem = readerState.chapters.getOrNull(chIdx) ?: continue
+                        val chParagraphs = allChapterParagraphs.getOrNull(chIdx) ?: emptyList()
+
+                        item(key = "ch_hdr_$chIdx") {
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(top = 12.dp)
+                                    .padding(
+                                        top = if (chIdx == loadedStartChapterIdx) 0.dp else 28.dp,
+                                        bottom = 14.dp
+                                    )
                             ) {
+                                if (chIdx > loadedStartChapterIdx) {
+                                    HorizontalDivider(
+                                        color = theme.accent.copy(alpha = 0.28f),
+                                        thickness = 1.dp,
+                                        modifier = Modifier.padding(bottom = 22.dp)
+                                    )
+                                }
+                                Text(
+                                    text = buildString {
+                                        append("CHAPTER ${chIdx + 1}")
+                                        if (chItem.arcLabel.isNotBlank()) append(" · ${chItem.arcLabel.uppercase()}")
+                                    },
+                                    color = theme.accent,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    letterSpacing = 1.1.sp,
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    chItem.title,
+                                    color = theme.ink,
+                                    fontFamily = fontOption.fontFamily,
+                                    fontSize = (settings.fontSizeSp + 8).sp,
+                                    fontWeight = FontWeight.Bold,
+                                    lineHeight = (settings.fontSizeSp + 14).sp,
+                                    modifier = Modifier.combinedClickable(
+                                        onClick = { showChrome = !showChrome }
+                                    )
+                                )
+                                if (chIdx == loadedStartChapterIdx) {
+                                    AnimatedVisibility(visible = readerState.showWhereWasI) {
+                                        Surface(
+                                            color = theme.surface,
+                                            shape = RoundedCornerShape(14.dp),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(top = 12.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(12.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text("Where was I?", color = theme.accent, style = MaterialTheme.typography.labelMedium)
+                                                    Text(
+                                                        readerState.activeSummary.ifBlank {
+                                                            readerState.highlights.firstOrNull()?.selectedText
+                                                                ?: "You left off in ${chItem.title}."
+                                                        },
+                                                        color = theme.mutedInk,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                                TextButton(onClick = { viewModel.dismissWhereWasI() }) {
+                                                    Text("Got it", color = theme.accent)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        itemsIndexed(chParagraphs, key = { pIdx, _ -> "p_${chIdx}_$pIdx" }) { pIdx, text ->
+                            val isSpeakingThis = ttsState.chapterIndex == chIdx && ttsState.paragraphIndex == pIdx
+                            ReaderParagraphBlock(
+                                text = text,
+                                paragraphIndex = pIdx,
+                                theme = theme,
+                                fontFamily = fontOption.fontFamily,
+                                fontSizeSp = settings.fontSizeSp,
+                                lineHeightMult = settings.lineHeightMultiplier,
+                                bionic = settings.bionicReading,
+                                colorCodeDialogue = settings.colorCodeDialogue,
+                                justify = settings.justifyText,
+                                indentFirstLine = !settings.webNovelSpacing,
+                                glowEnabled = settings.ttsGlowEnabled,
+                                highlightColorIndex = highlightsByChapterAndParagraph[chIdx to pIdx]?.colorIndex,
+                                activeWordStart = if (isSpeakingThis) ttsState.wordStartChar else -1,
+                                activeWordEnd = if (isSpeakingThis) ttsState.wordEndChar else -1,
+                                translation = readerState.chapterTranslations[chIdx to pIdx],
+                                onTap = {
+                                    if (showChrome) showChrome = false
+                                    viewModel.playChapterParagraph(chIdx, pIdx)
+                                },
+                                onLongPress = { selectedParagraphForAction = Triple(chIdx, pIdx, text) },
+                                onTapImage = { zoomedImagePath = it },
+                                onTapFootnote = { footnotePreview = it },
+                            )
+                        }
+
+                        item(key = "ch_end_$chIdx") {
+                            if (chIdx + 1 < readerState.chapters.size) {
                                 Row(
-                                    modifier = Modifier.padding(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 18.dp, bottom = 6.dp),
+                                    horizontalArrangement = Arrangement.Center,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text("Where was I?", color = theme.accent, style = MaterialTheme.typography.labelMedium)
-                                        Text(
-                                            readerState.activeSummary.ifBlank {
-                                                readerState.highlights.firstOrNull()?.selectedText
-                                                    ?: "You left off in ${chapter?.title.orEmpty()}."
-                                            },
-                                            color = theme.mutedInk,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    TextButton(onClick = { viewModel.dismissWhereWasI() }) {
-                                        Text("Got it", color = theme.accent)
+                                    Text(
+                                        text = "End of Chapter ${chIdx + 1} · Keep scrolling for ${readerState.chapters[chIdx + 1].title}",
+                                        color = theme.mutedInk.copy(alpha = 0.72f),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
+                            } else {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 28.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    HorizontalDivider(color = theme.mutedInk.copy(alpha = 0.2f))
+                                    Text(
+                                        "You reached the latest chapter",
+                                        color = theme.mutedInk,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        modifier = Modifier.padding(top = 8.dp)
+                                    )
+                                    TextButton(onClick = { showChrome = !showChrome }) {
+                                        Text("Open Reader Menu", color = theme.accent)
                                     }
                                 }
                             }
                         }
                     }
-                }
-
-                itemsIndexed(paragraphs, key = { idx, _ -> "p_${chapter?.id}_$idx" }) { idx, text ->
-                    ReaderParagraphBlock(
-                        text = text,
-                        paragraphIndex = idx,
-                        theme = theme,
-                        fontFamily = fontOption.fontFamily,
-                        fontSizeSp = settings.fontSizeSp,
-                        lineHeightMult = settings.lineHeightMultiplier,
-                        bionic = settings.bionicReading,
-                        colorCodeDialogue = settings.colorCodeDialogue,
-                        justify = settings.justifyText,
-                        indentFirstLine = !settings.webNovelSpacing,
-                        glowEnabled = settings.ttsGlowEnabled,
-                        highlightColorIndex = highlightsByParagraph[idx]?.colorIndex,
-                        activeWordStart = if (ttsState.paragraphIndex == idx) ttsState.wordStartChar else -1,
-                        activeWordEnd = if (ttsState.paragraphIndex == idx) ttsState.wordEndChar else -1,
-                        translation = readerState.translationMap[idx],
-                        onTap = {
-                            if (showChrome) showChrome = false
-                            viewModel.ttsEngine.playFrom(idx)
-                            viewModel.saveParagraphProgress(idx)
-                        },
-                        onLongPress = { selectedParagraphForAction = idx to text },
-                        onTapImage = { zoomedImagePath = it },
-                        onTapFootnote = { footnotePreview = it },
-                    )
-                }
-
-                item(key = "chapter_footer") {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 24.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        TextButton(
-                            onClick = { viewModel.selectChapter(readerState.currentChapterIndex - 1) },
-                            enabled = readerState.currentChapterIndex > 0
-                        ) {
-                            Text("← Previous", color = theme.accent)
+                } else {
+                    item(key = "chapter_header") {
+                        Column(modifier = Modifier.padding(bottom = 14.dp)) {
+                            if (chapter?.arcLabel?.isNotBlank() == true) {
+                                Text(
+                                    chapter.arcLabel.uppercase(),
+                                    color = theme.accent,
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                                Spacer(Modifier.height(4.dp))
+                            }
+                            Text(
+                                chapter?.title.orEmpty(),
+                                color = theme.ink,
+                                fontFamily = fontOption.fontFamily,
+                                fontSize = (settings.fontSizeSp + 8).sp,
+                                fontWeight = FontWeight.Bold,
+                                lineHeight = (settings.fontSizeSp + 14).sp,
+                                modifier = Modifier.combinedClickable(
+                                    onClick = { showChrome = !showChrome }
+                                )
+                            )
+                            // "Where Was I?" recap card after days away
+                            AnimatedVisibility(visible = readerState.showWhereWasI) {
+                                Surface(
+                                    color = theme.surface,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 12.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text("Where was I?", color = theme.accent, style = MaterialTheme.typography.labelMedium)
+                                            Text(
+                                                readerState.activeSummary.ifBlank {
+                                                    readerState.highlights.firstOrNull()?.selectedText
+                                                        ?: "You left off in ${chapter?.title.orEmpty()}."
+                                                },
+                                                color = theme.mutedInk,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        TextButton(onClick = { viewModel.dismissWhereWasI() }) {
+                                            Text("Got it", color = theme.accent)
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        TextButton(
-                            onClick = { showChrome = !showChrome }
+                    }
+
+                    itemsIndexed(paragraphs, key = { idx, _ -> "p_${chapter?.id}_$idx" }) { idx, text ->
+                        val isSpeakingThis = ttsState.chapterIndex == readerState.currentChapterIndex && ttsState.paragraphIndex == idx
+                        ReaderParagraphBlock(
+                            text = text,
+                            paragraphIndex = idx,
+                            theme = theme,
+                            fontFamily = fontOption.fontFamily,
+                            fontSizeSp = settings.fontSizeSp,
+                            lineHeightMult = settings.lineHeightMultiplier,
+                            bionic = settings.bionicReading,
+                            colorCodeDialogue = settings.colorCodeDialogue,
+                            justify = settings.justifyText,
+                            indentFirstLine = !settings.webNovelSpacing,
+                            glowEnabled = settings.ttsGlowEnabled,
+                            highlightColorIndex = highlightsByParagraph[idx]?.colorIndex,
+                            activeWordStart = if (isSpeakingThis) ttsState.wordStartChar else -1,
+                            activeWordEnd = if (isSpeakingThis) ttsState.wordEndChar else -1,
+                            translation = readerState.chapterTranslations[readerState.currentChapterIndex to idx] ?: readerState.translationMap[idx],
+                            onTap = {
+                                if (showChrome) showChrome = false
+                                viewModel.playChapterParagraph(readerState.currentChapterIndex, idx)
+                            },
+                            onLongPress = { selectedParagraphForAction = Triple(readerState.currentChapterIndex, idx, text) },
+                            onTapImage = { zoomedImagePath = it },
+                            onTapFootnote = { footnotePreview = it },
+                        )
+                    }
+
+                    item(key = "chapter_footer") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 24.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text("Menu", color = theme.mutedInk)
-                        }
-                        TextButton(
-                            onClick = { viewModel.selectChapter(readerState.currentChapterIndex + 1) },
-                            enabled = readerState.currentChapterIndex + 1 < readerState.chapters.size
-                        ) {
-                            Text("Next Chapter →", color = theme.accent)
+                            TextButton(
+                                onClick = { viewModel.selectChapter(readerState.currentChapterIndex - 1) },
+                                enabled = readerState.currentChapterIndex > 0
+                            ) {
+                                Text("← Previous", color = theme.accent)
+                            }
+                            TextButton(
+                                onClick = { showChrome = !showChrome }
+                            ) {
+                                Text("Menu", color = theme.mutedInk)
+                            }
+                            TextButton(
+                                onClick = { viewModel.selectChapter(readerState.currentChapterIndex + 1) },
+                                enabled = readerState.currentChapterIndex + 1 < readerState.chapters.size
+                            ) {
+                                Text("Next Chapter →", color = theme.accent)
+                            }
                         }
                     }
                 }
@@ -714,7 +989,21 @@ fun ReaderScreen(
         ) {
             Surface(
                 onClick = {
-                    scope.launch { listState.animateScrollToItem((ttsState.paragraphIndex + 1).coerceAtLeast(0)) }
+                    scope.launch {
+                        if (useInfiniteScroll) {
+                            val targetIdx = flatIndexForParagraph(ttsState.chapterIndex, ttsState.paragraphIndex)
+                            if (targetIdx != null) {
+                                listState.animateScrollToItem(targetIdx)
+                            } else if (ttsState.chapterIndex in readerState.chapters.indices) {
+                                loadedStartChapterIdx = ttsState.chapterIndex
+                                loadedEndChapterIdx = ttsState.chapterIndex
+                                delay(60L)
+                                listState.animateScrollToItem((ttsState.paragraphIndex + 1).coerceAtLeast(0))
+                            }
+                        } else {
+                            listState.animateScrollToItem((ttsState.paragraphIndex + 1).coerceAtLeast(0))
+                        }
+                    }
                 },
                 shape = CircleShape,
                 color = theme.accent,
@@ -736,7 +1025,7 @@ fun ReaderScreen(
             visible = ttsMenuActive && !dimLocked,
             collapsed = ttsMenuCollapsed,
             ttsState = ttsState,
-            totalParagraphs = paragraphs.size,
+            totalParagraphs = allChapterParagraphs.getOrNull(ttsState.chapterIndex)?.size ?: paragraphs.size,
             settings = settings,
             theme = theme,
             onCollapse = { ttsMenuCollapsed = true },
@@ -753,6 +1042,7 @@ fun ReaderScreen(
             onSleepTimer = { mins -> viewModel.ttsEngine.startSleepTimer(mins) },
             onCycleAmbient = { next -> viewModel.setAmbientSound(next, settings.ambientVolume) },
             onToggleGlow = { viewModel.updateSettings { it.copy(ttsGlowEnabled = !it.ttsGlowEnabled) } },
+            onToggleAutoNext = { viewModel.updateSettings { it.copy(ttsAutoNextChapter = !it.ttsAutoNextChapter) } },
             onOpenFullAudioStudio = { activeSheet = ReaderSheet.AUDIO },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -843,7 +1133,10 @@ fun ReaderScreen(
 
         // Auto-Dimming Screen Lock overlay while listening to TTS
         if (dimLocked) {
-            val activeParagraph = paragraphs.getOrNull(ttsState.paragraphIndex).orEmpty()
+            val activeParagraph = allChapterParagraphs
+                .getOrNull(ttsState.chapterIndex)
+                ?.getOrNull(ttsState.paragraphIndex)
+                .orEmpty()
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -960,7 +1253,7 @@ fun ReaderScreen(
     }
 
     // Long-press paragraph action dialog (Highlight, Note, Inline Translate, Save Vocab, Quote Card)
-    selectedParagraphForAction?.let { (pIdx, pText) ->
+    selectedParagraphForAction?.let { (cIdx, pIdx, pText) ->
         var noteText by remember { mutableStateOf("") }
         var colorIdx by remember { mutableIntStateOf(0) }
         AlertDialog(
@@ -988,7 +1281,7 @@ fun ReaderScreen(
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton(onClick = {
-                            viewModel.translateParagraph(pIdx, pText)
+                            viewModel.translateParagraph(pIdx, pText, chapterIndex = cIdx)
                             selectedParagraphForAction = null
                         }) {
                             Icon(Icons.Rounded.Translate, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -1007,7 +1300,7 @@ fun ReaderScreen(
             },
             confirmButton = {
                 Button(onClick = {
-                    viewModel.addHighlight(pIdx, pText.take(260), noteText, colorIdx)
+                    viewModel.addHighlight(pIdx, pText.take(260), noteText, colorIdx, chapterIndex = cIdx)
                     selectedParagraphForAction = null
                 }) { Text("Save Highlight") }
             },

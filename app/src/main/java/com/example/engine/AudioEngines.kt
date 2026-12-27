@@ -25,6 +25,7 @@ import kotlin.random.Random
 data class TtsUiState(
     val isReady: Boolean = false,
     val isPlaying: Boolean = false,
+    val chapterIndex: Int = 0,
     val paragraphIndex: Int = 0,
     val wordStartChar: Int = -1,
     val wordEndChar: Int = -1,
@@ -62,6 +63,7 @@ class GlowingTtsEngine(
     private var autoSkipClutter = true
     private var densityAdjust = true
     private var autoRewindSeconds = 4
+    private var autoNextChapter = true
 
     private var lastPauseTimestamp = 0L
     private var receivedRangeCallbackForCurrent = false
@@ -135,6 +137,7 @@ class GlowingTtsEngine(
         autoRewindSeconds: Int,
         densityAdjust: Boolean,
         pronunciationRules: List<PronunciationRuleEntity>,
+        autoNextChapter: Boolean = true,
     ) {
         this.baseSpeed = speed.coerceIn(0.5f, 3.0f)
         this.basePitch = pitch.coerceIn(0.6f, 1.5f)
@@ -143,13 +146,42 @@ class GlowingTtsEngine(
         this.autoRewindSeconds = autoRewindSeconds
         this.densityAdjust = densityAdjust
         this.rules = pronunciationRules
+        this.autoNextChapter = autoNextChapter
         _state.value = _state.value.copy(speed = this.baseSpeed)
     }
 
-    fun loadParagraphs(list: List<String>, startIndex: Int = 0) {
+    fun loadParagraphs(list: List<String>, startIndex: Int = 0, chapterIndex: Int = _state.value.chapterIndex) {
         paragraphs = list
         val safeIdx = startIndex.coerceIn(0, (list.size - 1).coerceAtLeast(0))
-        _state.value = _state.value.copy(paragraphIndex = safeIdx, wordStartChar = -1, wordEndChar = -1)
+        _state.value = _state.value.copy(
+            chapterIndex = chapterIndex,
+            paragraphIndex = safeIdx,
+            wordStartChar = -1,
+            wordEndChar = -1
+        )
+    }
+
+    /**
+     * Seamlessly loads a new chapter and immediately starts reading it with zero pause flash
+     * and zero auto-rewind delay. Used for TTS chapter auto-advance and infinite-scroll tap-to-speak.
+     */
+    fun loadAndPlayFrom(list: List<String>, startIndex: Int = 0, chapterIndex: Int = _state.value.chapterIndex) {
+        if (list.isEmpty()) {
+            pause()
+            return
+        }
+        paragraphs = list
+        val safeIdx = startIndex.coerceIn(0, list.lastIndex)
+        lastPauseTimestamp = 0L
+        fallbackJob?.cancel()
+        _state.value = _state.value.copy(
+            isPlaying = true,
+            chapterIndex = chapterIndex,
+            paragraphIndex = safeIdx,
+            wordStartChar = -1,
+            wordEndChar = -1
+        )
+        speakParagraph(safeIdx)
     }
 
     fun playFrom(paragraphIndex: Int = _state.value.paragraphIndex) {
@@ -225,10 +257,20 @@ class GlowingTtsEngine(
     private fun advanceToNextParagraph() {
         val next = _state.value.paragraphIndex + 1
         if (next >= paragraphs.size) {
-            pause()
-            onChapterFinished()
+            handleEndOfChapter()
         } else {
             speakParagraph(next)
+        }
+    }
+
+    private fun handleEndOfChapter() {
+        if (autoNextChapter) {
+            // Keep isPlaying = true to avoid UI pause flash during chapter handoff.
+            fallbackJob?.cancel()
+            activeSpeakToken++
+            onChapterFinished()
+        } else {
+            pause()
         }
     }
 
@@ -251,8 +293,7 @@ class GlowingTtsEngine(
             idx++
         }
         if (idx >= paragraphs.size) {
-            pause()
-            onChapterFinished()
+            handleEndOfChapter()
             return
         }
 

@@ -1,8 +1,12 @@
 package com.example.data
 
 import android.content.Context
+import com.example.engine.Ao3AutoTagger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import okhttp3.Credentials
 import okhttp3.MediaType.Companion.toMediaType
@@ -35,6 +39,9 @@ class LuminaRepository(
     val siteProfiles: Flow<List<SiteProfileEntity>> = dao.observeSiteProfiles()
     val browserBookmarks: Flow<List<BrowserBookmarkEntity>> = dao.observeBrowserBookmarks()
 
+    private val _autoTagStatus = MutableStateFlow("")
+    val autoTagStatus: StateFlow<String> = _autoTagStatus.asStateFlow()
+
     fun observeBook(bookId: Long): Flow<BookEntity?> = dao.observeBook(bookId)
     fun observeChapters(bookId: Long): Flow<List<ChapterEntity>> = dao.observeChapters(bookId)
     fun observeHighlights(bookId: Long): Flow<List<HighlightEntity>> = dao.observeHighlights(bookId)
@@ -65,13 +72,20 @@ class LuminaRepository(
                 return existing.id to true // Duplicate detected!
             }
         }
+        // Automatically inspect every newly added book's text and assign AO3-style tags
+        _autoTagStatus.value = "Auto-tagging \"${book.title}\"…"
+        val computedTags = runCatching {
+            Ao3AutoTagger.analyzeAndTag(book, chapters).allTags.joinToString(", ")
+        }.getOrDefault(book.tags)
         val bookId = dao.insertBook(
             book.copy(
+                tags = computedTags.ifBlank { book.tags },
                 totalChapters = chapters.size,
-                wordCount = chapters.sumOf { it.wordCount }
+                wordCount = chapters.sumOf { it.wordCount }.takeIf { it > 0 } ?: book.wordCount
             )
         )
         dao.insertChapters(chapters.mapIndexed { idx, ch -> ch.copy(bookId = bookId, chapterIndex = idx) })
+        _autoTagStatus.value = ""
         return bookId to false
     }
 

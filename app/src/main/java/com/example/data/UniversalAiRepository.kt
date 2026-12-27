@@ -17,19 +17,21 @@ enum class AiProviderPreset(
     val defaultModel: String,
     val protocol: String, // "openai", "gemini", "anthropic"
     val requiresKey: Boolean = true,
+    val isFreeTier: Boolean = false,
+    val tierNote: String = "Paid API · switch anytime",
 ) {
+    GEMINI("gemini", "Gemini", "https://generativelanguage.googleapis.com/v1beta", "gemini-2.5-flash", "gemini", isFreeTier = true, tierNote = "Free tier available (Google AI Studio) · switch anytime"),
+    GROQ("groq", "Groq", "https://api.groq.com/openai/v1/chat/completions", "llama-3.3-70b-versatile", "openai", isFreeTier = true, tierNote = "Free tier available (console.groq.com) · fast Llama 3.3"),
+    OPENROUTER("openrouter", "OpenRouter", "https://openrouter.ai/api/v1/chat/completions", "meta-llama/llama-3.3-70b-instruct:free", "openai", isFreeTier = true, tierNote = "Has free models ending in :free (openrouter.ai)"),
+    MISTRAL("mistral", "Mistral", "https://api.mistral.ai/v1/chat/completions", "mistral-small-latest", "openai", isFreeTier = true, tierNote = "Free Experiment tier available (console.mistral.ai)"),
     OPENAI("openai", "OpenAI", "https://api.openai.com/v1/chat/completions", "gpt-4o-mini", "openai"),
-    GROQ("groq", "Groq", "https://api.groq.com/openai/v1/chat/completions", "llama-3.3-70b-versatile", "openai"),
-    GEMINI("gemini", "Gemini", "https://generativelanguage.googleapis.com/v1beta", "gemini-2.5-flash", "gemini"),
     ANTHROPIC("anthropic", "Claude", "https://api.anthropic.com/v1/messages", "claude-3-5-haiku-latest", "anthropic"),
-    OPENROUTER("openrouter", "OpenRouter", "https://openrouter.ai/api/v1/chat/completions", "openrouter/auto", "openai"),
     DEEPSEEK("deepseek", "DeepSeek", "https://api.deepseek.com/v1/chat/completions", "deepseek-chat", "openai"),
-    MISTRAL("mistral", "Mistral", "https://api.mistral.ai/v1/chat/completions", "mistral-small-latest", "openai"),
     TOGETHER("together", "Together", "https://api.together.xyz/v1/chat/completions", "meta-llama/Llama-3.3-70B-Instruct-Turbo", "openai"),
-    CUSTOM("custom", "Custom URL", "http://localhost:11434/v1/chat/completions", "llama3.2", "openai", requiresKey = false);
+    CUSTOM("custom", "Custom / Local", "http://localhost:11434/v1/chat/completions", "llama3.2", "openai", requiresKey = false, isFreeTier = true, tierNote = "Free local (Ollama / LM Studio) or any OpenAI-compatible URL");
 
     companion object {
-        fun fromId(id: String): AiProviderPreset = entries.firstOrNull { it.id == id } ?: OPENAI
+        fun fromId(id: String): AiProviderPreset = entries.firstOrNull { it.id == id } ?: GEMINI
     }
 }
 

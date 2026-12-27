@@ -231,7 +231,7 @@ object EpubEngine {
             }
         }
 
-    private fun parseEpubStream(context: Context, input: InputStream, fallbackTitle: String): ParsedImportResult {
+    internal fun parseEpubStream(context: Context, input: InputStream, fallbackTitle: String): ParsedImportResult {
         val entries = mutableMapOf<String, ByteArray>()
         ZipInputStream(input).use { zis ->
             var entry = zis.nextEntry

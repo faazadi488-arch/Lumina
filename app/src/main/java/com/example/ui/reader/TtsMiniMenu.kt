@@ -83,6 +83,7 @@ fun FloatingTtsMiniMenu(
     onSleepTimer: (Int) -> Unit,
     onCycleAmbient: (AmbientSoundType) -> Unit,
     onToggleGlow: () -> Unit,
+    onToggleAutoNext: () -> Unit,
     onOpenFullAudioStudio: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -293,6 +294,13 @@ fun FloatingTtsMiniMenu(
                             selected = settings.ambientSound != AmbientSoundType.NONE,
                             onClick = { onCycleAmbient(nextAmbient) },
                             label = { Text(if (settings.ambientSound == AmbientSoundType.NONE) "Ambient" else settings.ambientSound.label) }
+                        )
+                        FilterChip(
+                            selected = settings.ttsAutoNextChapter,
+                            onClick = onToggleAutoNext,
+                            leadingIcon = { Icon(Icons.Rounded.SkipNext, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            label = { Text("Auto-Next") },
+                            modifier = Modifier.testTag("tts_mini_autonext_chip")
                         )
                         FilterChip(
                             selected = settings.ttsGlowEnabled,

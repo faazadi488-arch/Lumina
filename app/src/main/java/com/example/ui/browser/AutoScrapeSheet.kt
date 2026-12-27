@@ -15,12 +15,14 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FilterList
+import androidx.compose.material.icons.rounded.PlaylistAdd
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
@@ -45,6 +47,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.ReaderSettings
 import com.example.engine.BrowserPageScanResult
 import com.example.engine.DetectedLink
 
@@ -53,7 +56,16 @@ fun AutoScrapeSheetContent(
     scan: BrowserPageScanResult,
     isBusy: Boolean,
     progressText: String,
+    settings: ReaderSettings,
+    onUpdateSettings: ((ReaderSettings) -> ReaderSettings) -> Unit,
     onStartCompile: (
+        title: String,
+        author: String,
+        selectedLinks: List<Pair<String, String>>,
+        tocUrl: String?,
+        firstChapterUrl: String?,
+    ) -> Unit,
+    onAddToQueue: (
         title: String,
         author: String,
         selectedLinks: List<Pair<String, String>>,
@@ -86,6 +98,7 @@ fun AutoScrapeSheetContent(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -173,12 +186,17 @@ fun AutoScrapeSheetContent(
                         OutlinedButton(onClick = onCancel, shape = RoundedCornerShape(10.dp)) {
                             Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Stop")
+                            Text("Stop & Save")
                         }
                     }
                 }
             }
         }
+
+        ScrapeSpeedControlPanel(
+            settings = settings,
+            onUpdateSettings = onUpdateSettings
+        )
 
         // Quick selection pills
         if (scan.chapterLinks.isNotEmpty()) {
@@ -303,33 +321,62 @@ fun AutoScrapeSheetContent(
             }
         }
 
-        // Primary action button
-        Button(
-            onClick = {
-                onStartCompile(
-                    titleDraft,
-                    authorDraft,
-                    selectedInOrder,
-                    scan.tocUrl,
-                    scan.firstChapterUrl
-                )
-            },
-            enabled = !isBusy && (selectedInOrder.isNotEmpty() || !scan.tocUrl.isNullOrBlank() || !scan.firstChapterUrl.isNullOrBlank()),
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(52.dp)
-                .testTag("auto_scrape_compile_button")
-        ) {
-            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(20.dp))
-            Spacer(Modifier.width(8.dp))
-            val btnLabel = when {
-                selectedInOrder.isNotEmpty() -> "Download ${selectedInOrder.size} Chapters & Build EPUB"
-                !scan.tocUrl.isNullOrBlank() -> "Follow TOC & Build EPUB"
-                !scan.firstChapterUrl.isNullOrBlank() -> "Auto-Chain Chapters & Build EPUB"
-                else -> "Select Chapters to Download"
+        // Primary & Batch Queue action buttons
+        Text(
+            "Saved to Library & Downloads/Lumina as \"${titleDraft.ifBlank { scan.novelTitle }} (Ch. 1–${selectedInOrder.size.coerceAtLeast(1)})\"",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = {
+                    onAddToQueue(
+                        titleDraft,
+                        authorDraft,
+                        selectedInOrder,
+                        scan.tocUrl,
+                        scan.firstChapterUrl
+                    )
+                },
+                enabled = selectedInOrder.isNotEmpty() || !scan.tocUrl.isNullOrBlank() || !scan.firstChapterUrl.isNullOrBlank(),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .height(52.dp)
+                    .testTag("auto_scrape_queue_button")
+            ) {
+                Icon(Icons.Rounded.PlaylistAdd, contentDescription = "Add to batch queue", modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Queue")
             }
-            Text(btnLabel, fontWeight = FontWeight.SemiBold)
+            Button(
+                onClick = {
+                    onStartCompile(
+                        titleDraft,
+                        authorDraft,
+                        selectedInOrder,
+                        scan.tocUrl,
+                        scan.firstChapterUrl
+                    )
+                },
+                enabled = !isBusy && (selectedInOrder.isNotEmpty() || !scan.tocUrl.isNullOrBlank() || !scan.firstChapterUrl.isNullOrBlank()),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(52.dp)
+                    .testTag("auto_scrape_compile_button")
+            ) {
+                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(6.dp))
+                val btnLabel = when {
+                    selectedInOrder.isNotEmpty() -> "Download ${selectedInOrder.size} Ch."
+                    !scan.tocUrl.isNullOrBlank() -> "Follow TOC"
+                    !scan.firstChapterUrl.isNullOrBlank() -> "Auto-Chain"
+                    else -> "Select Chapters"
+                }
+                Text(btnLabel, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            }
         }
         Spacer(Modifier.height(14.dp))
     }

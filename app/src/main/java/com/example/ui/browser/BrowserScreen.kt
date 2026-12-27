@@ -32,9 +32,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -42,25 +45,32 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Colorize
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -82,6 +92,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.BrowserBookmarkEntity
 import com.example.data.ReaderSettings
 import com.example.data.SiteProfileEntity
@@ -114,9 +125,13 @@ fun BrowserScreen(
     var scanResult by remember { mutableStateOf<BrowserPageScanResult?>(null) }
     var bannerDismissedForUrl by remember { mutableStateOf("") }
     var pickedSelectorInfo by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var showAddSiteDialog by remember { mutableStateOf(false) }
+    var siteSearchQuery by remember { mutableStateOf("") }
+    var selectedSiteCategory by remember { mutableStateOf("All") }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var translationBanner by remember { mutableStateOf("") }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val queuedNovels by viewModel.queuedScrapeNovels.collectAsStateWithLifecycle()
 
     val matchedProfile = remember(currentUrl, siteProfiles) {
         if (currentUrl.isBlank()) null else SiteProfileCatalog.findBestProfile(currentUrl, siteProfiles)
@@ -226,57 +241,251 @@ fun BrowserScreen(
         }
 
         if (currentUrl.isBlank()) {
-            // Clean Start Page with Pinned Novel Site Shortcuts & Separate Reading List
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                Text("Novel Browser", style = MaterialTheme.typography.headlineMedium)
-                Text(
-                    "Open any novel's intro page or Table of Contents — Lumina automatically detects chapters, filters out non-chapter clutter, and compiles full chapters into an offline EPUB.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            // Quick Access Start Page: Pinned Sites + Saved Bookmarks + ALL Built-In & Custom Websites
+            val pinned = remember(bookmarks) { bookmarks.filter { it.isPinnedShortcut } }
+            val savedReadingList = remember(bookmarks) { bookmarks.filter { !it.isPinnedShortcut } }
+            val allQuickSites = remember(siteProfiles) {
+                val combined = (siteProfiles + SiteProfileCatalog.allProfiles)
+                    .distinctBy { it.domain.trim().lowercase() }
+                    .sortedBy { it.displayName.lowercase() }
+                combined
+            }
+            val siteCategories = remember {
+                listOf("All", "Aggregators", "Indie", "Asian Raws", "Forums", "Fanfic", "Directories")
+            }
+            val filteredQuickSites = remember(allQuickSites, siteSearchQuery, selectedSiteCategory) {
+                val q = siteSearchQuery.trim().lowercase()
+                allQuickSites.filter { site ->
+                    val matchesQuery = q.isEmpty() ||
+                        site.displayName.lowercase().contains(q) ||
+                        site.domain.lowercase().contains(q)
+                    val matchesCat = selectedSiteCategory == "All" ||
+                        classifySiteDomain(site.domain) == selectedSiteCategory
+                    matchesQuery && matchesCat
+                }
+            }
+            val pinnedUrlsByHost = remember(bookmarks) {
+                bookmarks.associateBy { extractHost(it.url) }
+            }
 
-                val pinned = bookmarks.filter { it.isPinnedShortcut }
-                Text("Pinned Sites", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(2),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    contentPadding = PaddingValues(bottom = 16.dp)
-                ) {
-                    items(pinned, key = { it.id }) { bm ->
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(2),
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                item(span = { GridItemSpan(maxLineSpan) }, key = "browser_start_header") {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Novel Browser", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))
+                            Surface(
+                                onClick = { showAddSiteDialog = true },
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.testTag("browser_add_site_button")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Add, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(16.dp))
+                                    Text("Add Site", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                        Text(
+                            "Tap any website below for quick access. Lumina auto-detects chapters, skips clutter, and compiles full chapters into an offline EPUB.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                if (pinned.isNotEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }, key = "header_pinned") {
+                        Text(
+                            "Pinned Quick Access (${pinned.size})",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(top = 6.dp)
+                        )
+                    }
+                    items(pinned, key = { "pin_${it.id}" }) { bm ->
                         Surface(
                             onClick = { navigateTo(bm.url) },
                             shape = RoundedCornerShape(16.dp),
                             color = MaterialTheme.colorScheme.surface,
                             tonalElevation = 2.dp,
+                            modifier = Modifier.testTag("browser_pinned_site_${bm.id}")
                         ) {
-                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(bm.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(bm.url.removePrefix("https://"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Row(
+                                modifier = Modifier.padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(bm.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(bm.url.removePrefix("https://").removePrefix("http://"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                IconButton(onClick = { viewModel.deleteBookmark(bm) }) {
+                                    Icon(Icons.Rounded.Delete, contentDescription = "Remove pinned site", modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                             }
                         }
                     }
-                    items(bookmarks.filter { !it.isPinnedShortcut }, key = { "bm_${it.id}" }) { bm ->
+                }
+
+                if (savedReadingList.isNotEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }, key = "header_bookmarks") {
+                        Text(
+                            "Saved Bookmarks (${savedReadingList.size})",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.padding(top = 6.dp)
+                        )
+                    }
+                    items(savedReadingList, key = { "bm_${it.id}" }) { bm ->
                         Surface(
                             onClick = { navigateTo(bm.url) },
                             shape = RoundedCornerShape(16.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant,
                         ) {
-                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Rounded.Bookmark, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(bm.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Row(
+                                modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Rounded.Bookmark, contentDescription = null, modifier = Modifier.size(15.dp), tint = MaterialTheme.colorScheme.primary)
+                                Spacer(Modifier.width(6.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(bm.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(bm.url.removePrefix("https://").removePrefix("http://"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
-                                Text(bm.url.removePrefix("https://"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                                IconButton(onClick = { viewModel.deleteBookmark(bm) }) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Delete bookmark", modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                             }
                         }
                     }
+                }
+
+                // All Websites Quick Access Directory
+                item(span = { GridItemSpan(maxLineSpan) }, key = "header_all_sites") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+                        Text(
+                            "All Websites (${filteredQuickSites.size} of ${allQuickSites.size})",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                BasicTextField(
+                                    value = siteSearchQuery,
+                                    onValueChange = { siteSearchQuery = it },
+                                    singleLine = true,
+                                    textStyle = MaterialTheme.typography.bodySmall.copy(color = MaterialTheme.colorScheme.onSurface),
+                                    decorationBox = { inner ->
+                                        Box(modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)) {
+                                            if (siteSearchQuery.isEmpty()) {
+                                                Text("Filter quick access sites…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            }
+                                            inner()
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("browser_sites_search_input")
+                                )
+                                if (siteSearchQuery.isNotEmpty()) {
+                                    IconButton(onClick = { siteSearchQuery = "" }) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Clear site filter", modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            siteCategories.forEach { cat ->
+                                FilterChip(
+                                    selected = selectedSiteCategory == cat,
+                                    onClick = { selectedSiteCategory = cat },
+                                    label = { Text(cat, style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                items(filteredQuickSites, key = { "site_${it.domain}" }) { site ->
+                    val siteUrl = "https://${site.domain}"
+                    val existingBm = pinnedUrlsByHost[extractHost(siteUrl)]
+                    val isPinned = existingBm?.isPinnedShortcut == true
+                    Surface(
+                        onClick = { navigateTo(siteUrl) },
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        tonalElevation = 1.dp,
+                        modifier = Modifier.testTag("browser_quick_site_${site.domain}")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 12.dp, end = 2.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    site.displayName,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    site.domain,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    if (existingBm != null && isPinned) {
+                                        viewModel.deleteBookmark(existingBm)
+                                        viewModel.showToast("Unpinned ${site.displayName}")
+                                    } else {
+                                        viewModel.saveBookmark(site.displayName, siteUrl, pinned = true)
+                                        viewModel.showToast("Pinned ${site.displayName} to Quick Access")
+                                    }
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = if (isPinned) Icons.Rounded.PushPin else Icons.Outlined.PushPin,
+                                    contentDescription = if (isPinned) "Unpin ${site.displayName}" else "Pin ${site.displayName}",
+                                    tint = if (isPinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                item(span = { GridItemSpan(maxLineSpan) }, key = "browser_start_footer") {
+                    Spacer(Modifier.height(20.dp))
                 }
             }
         } else {
@@ -421,7 +630,7 @@ fun BrowserScreen(
                                         modifier = Modifier.weight(1f)
                                     )
                                     TextButton(onClick = { viewModel.cancelActiveScrape() }) {
-                                        Text("Stop")
+                                        Text("Stop & Save")
                                     }
                                 }
                             }
@@ -486,6 +695,31 @@ fun BrowserScreen(
                                         Icon(Icons.Rounded.Close, contentDescription = "Dismiss banner", modifier = Modifier.size(18.dp))
                                     }
                                 }
+                            }
+                        }
+                    }
+
+                    // One-tap Batch Queue pill when user queues several novels from the browser
+                    AnimatedVisibility(visible = queuedNovels.isNotEmpty() && !isScraperBusy) {
+                        Surface(
+                            onClick = { viewModel.startBatchScrapeQueue() },
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shadowElevation = 6.dp,
+                            modifier = Modifier.testTag("browser_batch_queue_pill")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(Icons.Rounded.Download, contentDescription = null, tint = MaterialTheme.colorScheme.onSecondaryContainer, modifier = Modifier.size(16.dp))
+                                Text(
+                                    "Scrape All (${queuedNovels.size} queued)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                             }
                         }
                     }
@@ -556,6 +790,8 @@ fun BrowserScreen(
                 scan = scanResult!!,
                 isBusy = isScraperBusy,
                 progressText = scraperProgressText,
+                settings = settings,
+                onUpdateSettings = viewModel::updateSettings,
                 onStartCompile = { title, author, selectedLinks, tocUrl, firstChapterUrl ->
                     viewModel.autoScrapeFromBrowser(
                         sourceUrl = scanResult!!.pageUrl,
@@ -569,6 +805,17 @@ fun BrowserScreen(
                             onOpenBook(bookId)
                         }
                     )
+                },
+                onAddToQueue = { title, author, selectedLinks, tocUrl, firstChapterUrl ->
+                    viewModel.addBrowserNovelToBatchQueue(
+                        sourceUrl = scanResult!!.pageUrl,
+                        title = title,
+                        author = author,
+                        chapterLinks = selectedLinks,
+                        tocUrl = tocUrl,
+                        firstChapterUrl = firstChapterUrl
+                    )
+                    showAutoScrapeSheet = false
                 },
                 onCancel = { viewModel.cancelActiveScrape() },
                 onOpenToc = { tocUrl ->
@@ -679,6 +926,65 @@ fun BrowserScreen(
                 TextButton(onClick = { pickedSelectorInfo = null }) { Text("Cancel") }
             }
         )
+    }
+    // Add Quick Access Website Dialog
+    if (showAddSiteDialog) {
+        var siteName by remember { mutableStateOf("") }
+        var siteUrl by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showAddSiteDialog = false },
+            title = { Text("Add Quick Access Site") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = siteName,
+                        onValueChange = { siteName = it },
+                        label = { Text("Display Name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("browser_add_site_name_input")
+                    )
+                    OutlinedTextField(
+                        value = siteUrl,
+                        onValueChange = { siteUrl = it },
+                        label = { Text("Website URL (e.g. royalroad.com)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("browser_add_site_url_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val trimmed = siteUrl.trim()
+                    if (trimmed.isNotBlank()) {
+                        val fullUrl = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) trimmed else "https://$trimmed"
+                        val host = extractHost(fullUrl).ifBlank { trimmed }
+                        val title = siteName.trim().ifBlank { host }
+                        viewModel.saveBookmark(title, fullUrl, pinned = true)
+                        viewModel.saveCustomSiteProfile(host, title, "h1", "article, .chapter-content, #chapter-content", "a[rel=next]")
+                        showAddSiteDialog = false
+                    }
+                }) { Text("Pin Site") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddSiteDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+}
+
+private fun extractHost(url: String): String =
+    runCatching { java.net.URI(url).host?.lowercase()?.removePrefix("www.").orEmpty() }
+        .getOrDefault(url.lowercase().removePrefix("https://").removePrefix("http://").substringBefore('/'))
+
+private fun classifySiteDomain(domain: String): String {
+    val d = domain.lowercase()
+    return when {
+        d.contains("archiveofourown") || d.contains("fanfiction") || d.contains("quotev") || d.contains("inkitt") || d.contains("fanfic") || d.contains("tthfanfic") -> "Fanfic"
+        d.contains("forum") || d.contains("spacebattles") || d.contains("sufficientvelocity") || d.contains("questionablequesting") || d.contains("fiction.live") || d.contains("bulbagarden") -> "Forums"
+        d.contains("syosetu") || d.contains("kakuyomu") || d.contains("munpia") || d.contains("novelpia") || d.contains("kakao") || d.contains("naver") || d.contains("qidian") || d.contains("jjwxc") || d.contains("ciweimao") -> "Asian Raws"
+        d.contains("novelupdates") || d.contains("webnovelfinder") || d.contains("novelpedia") -> "Directories"
+        d.contains("royalroad") || d.contains("scribblehub") || d.contains("wuxiaworld") || d.contains("webnovel.com") || d.contains("wattpad") || d.contains("tapas") || d.contains("j-novel") || d.contains("goodnovel") || d.contains("meganovel") || d.contains("chereads") -> "Indie"
+        else -> "Aggregators"
     }
 }
 

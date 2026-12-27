@@ -77,6 +77,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.BookEntity
 import com.example.data.PronunciationRuleEntity
 import com.example.data.ReaderSettings
@@ -84,6 +85,7 @@ import com.example.data.ReadingStatEntity
 import com.example.data.ScraperJobEntity
 import com.example.data.SiteProfileEntity
 import com.example.data.VocabEntity
+import com.example.engine.DeviceLibraryScanner
 import com.example.engine.ScraperPreview
 import com.example.engine.SiteAdapterEngine
 import com.example.engine.SiteProfileCatalog
@@ -106,13 +108,17 @@ fun StudioScreen(
     settings: ReaderSettings,
     viewModel: LuminaViewModel,
     onOpenGuide: () -> Unit,
+    onOpenBook: (Long) -> Unit = {},
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
     val tabs = listOf("Convert & Tools", "Web Scraper", "Audio & Vocab", "Settings & Stats")
 
-    // Pick up URL sent from Library clipboard or Browser "Extract" button
+    // Pick up URL sent from Library clipboard or Browser "Extract" button, or direct tab jump (e.g. API Key)
     var urlField by remember { mutableStateOf("") }
     LaunchedEffect(Unit) {
+        viewModel.consumePendingStudioTab()?.let { tabIdx ->
+            selectedTab = tabIdx.coerceIn(0, tabs.lastIndex)
+        }
         viewModel.consumePendingScraperUrl()?.let { url ->
             urlField = url
             selectedTab = 1
@@ -125,13 +131,28 @@ fun StudioScreen(
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding()
     ) {
-        Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
-            Text("Studio", style = MaterialTheme.typography.headlineLarge)
-            Spacer(Modifier.height(4.dp))
-            Text(
-                "Batch convert, scrape novels, merge EPUBs, tune TTS rules, and sync.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Studio", style = MaterialTheme.typography.headlineLarge)
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    "Batch convert, scrape novels, manage API keys, tune TTS & sync.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            FilterChip(
+                selected = selectedTab == 3,
+                onClick = { selectedTab = 3 },
+                leadingIcon = { Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                label = { Text("API Key") },
+                modifier = Modifier.testTag("studio_header_apikey_chip")
             )
         }
 
@@ -168,9 +189,12 @@ fun StudioScreen(
                     preview = scraperPreview,
                     isBusy = isScraperBusy,
                     progressText = scraperProgressText,
+                    books = books,
                     jobs = jobs,
                     profiles = siteProfiles,
-                    viewModel = viewModel
+                    settings = settings,
+                    viewModel = viewModel,
+                    onOpenBook = onOpenBook
                 )
                 2 -> AudioAndVocabTab(rules, vocab, viewModel)
                 3 -> StatsAndSyncTab(stats, settings, viewModel, onOpenGuide)
@@ -298,9 +322,12 @@ private fun WebScraperTab(
     preview: ScraperPreview?,
     isBusy: Boolean,
     progressText: String,
+    books: List<BookEntity>,
     jobs: List<ScraperJobEntity>,
     profiles: List<SiteProfileEntity>,
+    settings: ReaderSettings,
     viewModel: LuminaViewModel,
+    onOpenBook: (Long) -> Unit,
 ) {
     var mirrorUrl by remember { mutableStateOf("") }
     var title by remember { mutableStateOf("") }
@@ -309,6 +336,10 @@ private fun WebScraperTab(
     var endCh by remember { mutableStateOf("10") }
     var wifiOnly by remember { mutableStateOf(true) }
     var showProfiles by remember { mutableStateOf(false) }
+    var batchUrlsText by remember { mutableStateOf("") }
+    var batchStartCh by remember { mutableStateOf("1") }
+    var batchEndCh by remember { mutableStateOf("25") }
+    val queuedNovels by viewModel.queuedScrapeNovels.collectAsStateWithLifecycle()
 
     val matched = remember(initialUrl, profiles) {
         if (initialUrl.isBlank()) null else SiteProfileCatalog.findBestProfile(initialUrl, profiles)
@@ -361,10 +392,29 @@ private fun WebScraperTab(
             Switch(checked = wifiOnly, onCheckedChange = { wifiOnly = it })
         }
 
+        com.example.ui.browser.ScrapeSpeedControlPanel(
+            settings = settings,
+            onUpdateSettings = viewModel::updateSettings
+        )
+
         if (isBusy) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-            if (progressText.isNotBlank()) {
-                Text(progressText, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    progressText.ifBlank { "Scraping chapters…" },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedButton(
+                    onClick = { viewModel.cancelActiveScrape() },
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.testTag("studio_scrape_stop_save_button")
+                ) {
+                    Text("Stop & Save")
+                }
             }
         }
 
@@ -410,6 +460,77 @@ private fun WebScraperTab(
         }
     }
 
+    // Scrape Several Novels Together (Browser Queue + Multi-URL Paste)
+    StudioCard(title = "Scrape Several Novels Together") {
+        Text(
+            "Scrapes up to 3 novels in parallel in the background. Each EPUB & its chapter files are saved to Downloads/Lumina and named \"Title (Ch. First–Last)\".",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        if (queuedNovels.isNotEmpty()) {
+            Text("Queued from Browser (${queuedNovels.size})", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+            queuedNovels.forEach { task ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(task.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("${task.chapterLinks.size} detected chapters", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    IconButton(onClick = { viewModel.removeFromBatchQueue(task.id) }) {
+                        Icon(Icons.Rounded.Delete, contentDescription = "Remove from queue")
+                    }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(onClick = { viewModel.clearBatchQueue() }, shape = RoundedCornerShape(12.dp)) {
+                    Text("Clear")
+                }
+                Button(
+                    onClick = { viewModel.startBatchScrapeQueue() },
+                    enabled = !isBusy,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f).testTag("studio_batch_start_queue_button")
+                ) {
+                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Scrape All (${queuedNovels.size})")
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        }
+        OutlinedTextField(
+            value = batchUrlsText,
+            onValueChange = { batchUrlsText = it },
+            label = { Text("Or paste multiple novel URLs (one per line)") },
+            minLines = 3,
+            maxLines = 6,
+            modifier = Modifier.fillMaxWidth().testTag("studio_batch_urls_input")
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(value = batchStartCh, onValueChange = { batchStartCh = it }, label = { Text("From Ch") }, singleLine = true, modifier = Modifier.weight(1f))
+            OutlinedTextField(value = batchEndCh, onValueChange = { batchEndCh = it }, label = { Text("To Ch") }, singleLine = true, modifier = Modifier.weight(1f))
+        }
+        Button(
+            onClick = {
+                viewModel.scrapeMultipleUrlsTogether(
+                    rawUrls = batchUrlsText,
+                    startChapter = batchStartCh.toIntOrNull() ?: 1,
+                    endChapter = batchEndCh.toIntOrNull() ?: 25
+                )
+            },
+            enabled = !isBusy && batchUrlsText.isNotBlank(),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth().testTag("studio_batch_paste_start_button")
+        ) {
+            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Scrape Pasted Novels Together")
+        }
+    }
+
     // Supported Site Profiles expandable card
     StudioCard(title = "Site Selector Profiles (${SiteProfileCatalog.allProfiles.size})") {
         TextButton(onClick = { showProfiles = !showProfiles }) {
@@ -428,6 +549,44 @@ private fun WebScraperTab(
                         Text(adapter.strategy.label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                     }
                     Text("${p.domain} · ${p.bodySelector}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+            }
+        }
+    }
+
+    // Dedicated shelf showing ALL Scraped Books
+    val scrapedBooks = remember(books) {
+        books.filter { it.sourceUrl.isNotBlank() || it.collectionName.equals("Web Novels", true) }
+    }
+    StudioCard(title = "My Scraped Books (${scrapedBooks.size})") {
+        if (scrapedBooks.isEmpty()) {
+            Text(
+                "Books you scrape from Novel Browser or the Web Scraper appear here with chapter count, word length, and file size.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        } else {
+            scrapedBooks.forEach { b ->
+                val meta = buildList {
+                    add("${b.totalChapters} ch")
+                    if (b.wordCount > 0) add(DeviceLibraryScanner.formatWordCount(b.wordCount))
+                    if (b.fileSizeBytes > 0L) add(DeviceLibraryScanner.formatFileSize(b.fileSizeBytes))
+                }.joinToString(" · ")
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onOpenBook(b.id) }
+                        .padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(b.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(meta, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    TextButton(onClick = { onOpenBook(b.id) }) {
+                        Text("Open")
+                    }
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
             }
@@ -573,69 +732,10 @@ private fun StatsAndSyncTab(
     var showKey by remember { mutableStateOf(false) }
     val activePreset = AiProviderPreset.fromId(settings.aiProvider)
 
-    // Always-accessible Help Guide & Hand Gestures Card
-    StudioCard(title = "App Guide & Hand Gestures") {
+    // Promoted to the TOP so API Key entry is immediately visible!
+    StudioCard(title = "AI Provider & API Key (Free Options Available)") {
         Text(
-            "Re-open the walkthrough anytime to review reader gestures, the collapsible Read Aloud mini-menu, and automatic novel-to-EPUB scraping.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable {
-                    viewModel.updateSettings { it.copy(gesturesEnabled = !it.gesturesEnabled) }
-                },
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(Icons.Rounded.Gesture, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
-            Spacer(Modifier.width(8.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text("Enable Hand Gestures", style = MaterialTheme.typography.bodyMedium)
-                Text(
-                    "Swipe page/chapter, pinch text size, edge dim & brightness, 2-finger play/pause",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            Switch(
-                checked = settings.gesturesEnabled,
-                onCheckedChange = { c ->
-                    viewModel.updateSettings { it.copy(gesturesEnabled = c) }
-                },
-                modifier = Modifier.testTag("settings_gestures_switch")
-            )
-        }
-        Button(
-            onClick = onOpenGuide,
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("settings_open_guide_button")
-        ) {
-            Icon(Icons.AutoMirrored.Rounded.HelpOutline, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text("Open App Guide")
-        }
-    }
-
-    // App-wide Appearance (Dark / Grey / Light)
-    StudioCard(title = "App Appearance") {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            AppAppearance.entries.forEach { mode ->
-                FilterChip(
-                    selected = settings.appAppearance == mode.id,
-                    onClick = { viewModel.updateSettings { it.copy(appAppearance = mode.id) } },
-                    label = { Text(mode.label) }
-                )
-            }
-        }
-    }
-
-    // Universal BYOK AI Provider & API Key
-    StudioCard(title = "AI Provider & API Key") {
-        Text(
-            "Stored locally on your device. Supports OpenAI, Groq, Gemini, Claude, OpenRouter, DeepSeek, Mistral, Together, or any custom OpenAI-compatible URL (e.g. Ollama).",
+            "Stored locally on your device. Pick a free-tier option (Gemini, Groq, OpenRouter :free, Mistral, or local Ollama) or any paid provider — you can switch providers, models, or keys anytime.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -646,6 +746,7 @@ private fun StatsAndSyncTab(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             AiProviderPreset.entries.forEach { preset ->
+                val chipLabel = if (preset.isFreeTier) "${preset.label} (Free)" else preset.label
                 FilterChip(
                     selected = settings.aiProvider == preset.id,
                     onClick = {
@@ -659,9 +760,21 @@ private fun StatsAndSyncTab(
                             )
                         }
                     },
-                    label = { Text(preset.label) }
+                    label = { Text(chipLabel) }
                 )
             }
+        }
+        Surface(
+            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                activePreset.tierNote,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+            )
         }
         OutlinedTextField(
             value = apiKeyDraft,
@@ -735,6 +848,65 @@ private fun StatsAndSyncTab(
                 viewModel.showToast("API key cleared")
             }) {
                 Text("Clear Saved Key", color = MaterialTheme.colorScheme.error)
+            }
+        }
+    }
+
+    // Always-accessible Help Guide & Hand Gestures Card
+    StudioCard(title = "App Guide & Hand Gestures") {
+        Text(
+            "Re-open the walkthrough anytime to review reader gestures, the collapsible Read Aloud mini-menu, and automatic novel-to-EPUB scraping.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable {
+                    viewModel.updateSettings { it.copy(gesturesEnabled = !it.gesturesEnabled) }
+                },
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Rounded.Gesture, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(8.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Enable Hand Gestures", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    "Swipe page/chapter, pinch text size, edge dim & brightness, 2-finger play/pause",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = settings.gesturesEnabled,
+                onCheckedChange = { c ->
+                    viewModel.updateSettings { it.copy(gesturesEnabled = c) }
+                },
+                modifier = Modifier.testTag("settings_gestures_switch")
+            )
+        }
+        Button(
+            onClick = onOpenGuide,
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("settings_open_guide_button")
+        ) {
+            Icon(Icons.AutoMirrored.Rounded.HelpOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Open App Guide")
+        }
+    }
+
+    // App-wide Appearance (Dark / Grey / Light)
+    StudioCard(title = "App Appearance") {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AppAppearance.entries.forEach { mode ->
+                FilterChip(
+                    selected = settings.appAppearance == mode.id,
+                    onClick = { viewModel.updateSettings { it.copy(appAppearance = mode.id) } },
+                    label = { Text(mode.label) }
+                )
             }
         }
     }

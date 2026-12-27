@@ -290,6 +290,8 @@ object WebNovelScraper {
         endChapter: Int,
         cookies: String,
         userAgent: String,
+        speedConfig: ScrapeSpeedConfig = ScrapeSpeedConfig(),
+        shouldStop: () -> Boolean = { false },
         onProgress: (completed: Int, total: Int, currentTitle: String) -> Unit,
     ): Result<List<ChapterEntity>> {
         val totalWanted = (endChapter - startChapter + 1).coerceAtLeast(1)
@@ -307,10 +309,15 @@ object WebNovelScraper {
 
         if (preview.chapterLinks.size >= 2) {
             val slice = preview.chapterLinks.drop((startChapter - 1).coerceAtLeast(0)).take(totalWanted)
-            slice.forEachIndexed { idx, (chTitle, rawChUrl) ->
+            for ((idx, pair) in slice.withIndex()) {
+                if (shouldStop()) break
+                val (chTitle, rawChUrl) = pair
                 val chUrl = SiteAdapterEngine.prepareChapterUrl(rawChUrl, adapter)
-                // Adaptive rate limiting with randomized jitter
-                if (idx > 0) delay(Random.nextLong(650L, 1450L))
+                if (idx > 0) {
+                    val waitMs = speedConfig.nextDelayMs()
+                    if (waitMs > 0L) delay(waitMs)
+                    if (shouldStop()) break
+                }
                 val res = fetchWithBackoff(chUrl, cookies, effectiveUa)
                 val raw = res.getOrNull().orEmpty()
                 val extracted = SiteAdapterEngine.extractChapter(chUrl, raw, chTitle, adapter)
@@ -332,8 +339,12 @@ object WebNovelScraper {
             // Follow Next Chapter pagination sequentially
             var next: String? = startUrl
             var count = 0
-            while (next != null && count < totalWanted) {
-                if (count > 0) delay(Random.nextLong(650L, 1450L))
+            while (next != null && count < totalWanted && !shouldStop()) {
+                if (count > 0) {
+                    val waitMs = speedConfig.nextDelayMs()
+                    if (waitMs > 0L) delay(waitMs)
+                    if (shouldStop()) break
+                }
                 val currentUrl = SiteAdapterEngine.prepareChapterUrl(next, adapter)
                 val res = fetchWithBackoff(currentUrl, cookies, effectiveUa)
                 val raw = res.getOrNull().orEmpty()
@@ -372,6 +383,8 @@ object WebNovelScraper {
         maxFallbackChapters: Int = 50,
         cookies: String = "",
         userAgent: String = "",
+        speedConfig: ScrapeSpeedConfig = ScrapeSpeedConfig(),
+        shouldStop: () -> Boolean = { false },
         onProgress: (completed: Int, total: Int, currentTitle: String) -> Unit,
     ): Result<List<ChapterEntity>> {
         val adapter = SiteAdapterEngine.resolveAdapter(sourceUrl)
@@ -381,7 +394,7 @@ object WebNovelScraper {
         var targetLinks = chapterLinks
 
         // If user started on an intro page with fewer than 2 inline links, run the dedicated site adapter
-        if (targetLinks.size < 2) {
+        if (targetLinks.size < 2 && !shouldStop()) {
             onProgress(0, 1, "Running ${adapter.strategy.label}…")
             val entryUrl = tocUrl ?: sourceUrl
             val entryRes = fetchWithBackoff(SiteAdapterEngine.prepareChapterUrl(entryUrl, adapter), cookies, effectiveUa)
@@ -405,9 +418,15 @@ object WebNovelScraper {
         val seenTitles = mutableSetOf<String>()
 
         if (targetLinks.isNotEmpty()) {
-            targetLinks.forEachIndexed { idx, (chTitle, rawChUrl) ->
+            for ((idx, pair) in targetLinks.withIndex()) {
+                if (shouldStop()) break
+                val (chTitle, rawChUrl) = pair
                 val chUrl = SiteAdapterEngine.prepareChapterUrl(rawChUrl, adapter)
-                if (idx > 0) delay(Random.nextLong(550L, 1200L))
+                if (idx > 0) {
+                    val waitMs = speedConfig.nextDelayMs()
+                    if (waitMs > 0L) delay(waitMs)
+                    if (shouldStop()) break
+                }
                 val res = fetchWithBackoff(chUrl, cookies, effectiveUa)
                 val raw = res.getOrNull().orEmpty()
                 val extracted = SiteAdapterEngine.extractChapter(chUrl, raw, chTitle, adapter)
@@ -433,8 +452,12 @@ object WebNovelScraper {
         var next: String? = firstChapterUrl ?: sourceUrl
         val visited = mutableSetOf<String>()
         var count = 0
-        while (next != null && count < maxFallbackChapters && visited.add(next.lowercase().trimEnd('/'))) {
-            if (count > 0) delay(Random.nextLong(550L, 1200L))
+        while (next != null && count < maxFallbackChapters && !shouldStop() && visited.add(next.lowercase().trimEnd('/'))) {
+            if (count > 0) {
+                val waitMs = speedConfig.nextDelayMs()
+                if (waitMs > 0L) delay(waitMs)
+                if (shouldStop()) break
+            }
             val currentUrl = SiteAdapterEngine.prepareChapterUrl(next, adapter)
             val res = fetchWithBackoff(currentUrl, cookies, effectiveUa)
             if (res.isFailure && count == 0) {

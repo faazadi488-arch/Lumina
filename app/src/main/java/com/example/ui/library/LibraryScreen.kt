@@ -2,10 +2,13 @@ package com.example.ui.library
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -41,12 +44,15 @@ import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Sort
 import androidx.compose.material.icons.rounded.Tonality
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -88,10 +94,24 @@ import com.example.data.BookEntity
 import com.example.data.CollectionEntity
 import com.example.data.ReaderSettings
 import com.example.data.ReadingStatEntity
+import com.example.engine.DeviceLibraryScanner
 import com.example.ui.LuminaViewModel
 import com.example.ui.theme.AppAppearance
 import java.io.File
 import java.time.LocalDate
+
+enum class LibrarySortMode(val label: String) {
+    RECENT("Recent"),
+    TITLE("Title A–Z"),
+    AUTHOR("Author"),
+    WORDS_DESC("Words ↓"),
+    WORDS_ASC("Words ↑"),
+    SIZE_DESC("Size ↓"),
+    SIZE_ASC("Size ↑"),
+    CHAPTERS("Chapters"),
+    PROGRESS("Progress"),
+    NEWEST("Newest"),
+}
 
 @Composable
 fun LibraryScreen(
@@ -104,14 +124,24 @@ fun LibraryScreen(
     onOpenBook: (Long) -> Unit,
     onOpenUrlInScraper: (String) -> Unit,
     onOpenGuide: () -> Unit,
+    onOpenApiKeys: () -> Unit = {},
 ) {
     val context = LocalContext.current
     var searchQuery by remember { mutableStateOf("") }
     var selectedCollection by remember { mutableStateOf("All") }
+    var selectedSortMode by remember { mutableStateOf(LibrarySortMode.RECENT) }
+    var selectedTags by remember { mutableStateOf(setOf<String>()) }
     var showNewCollectionDialog by remember { mutableStateOf(false) }
+    var showFoldersDialog by remember { mutableStateOf(false) }
     var showPinDialog by remember { mutableStateOf(false) }
     var bookForOptions by remember { mutableStateOf<BookEntity?>(null) }
     var clipboardUrl by remember { mutableStateOf<String?>(null) }
+    val isScanningStorage by viewModel.isScanningStorage.collectAsStateWithLifecycle()
+    val storageScanProgress by viewModel.storageScanProgress.collectAsStateWithLifecycle()
+    val autoTagStatus by viewModel.autoTagStatus.collectAsStateWithLifecycle()
+    val scanFolders = remember(settings.libraryScanFolders) {
+        settings.libraryScanFolders.lines().map { it.trim() }.filter { it.isNotBlank() }
+    }
 
     // Detect novel URL in clipboard subtly on launch
     LaunchedEffect(Unit) {
@@ -132,6 +162,20 @@ fun LibraryScreen(
         }
     }
 
+    val folderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            viewModel.addScanFolderUri(uri)
+        }
+    }
+
     val streakDays = remember(stats) { viewModel.currentStreakDays(stats) }
     val todayMinutes = remember(stats) {
         val todayKey = LocalDate.now().toString()
@@ -139,21 +183,71 @@ fun LibraryScreen(
     }
     val goalProgress = (todayMinutes.toFloat() / settings.dailyGoalMinutes.coerceAtLeast(1)).coerceIn(0f, 1f)
 
-    val filteredBooks = remember(books, searchQuery, selectedCollection, unlockedHiddenShelf) {
-        books.filter { book ->
+    val scrapedCount = remember(books, unlockedHiddenShelf) {
+        books.count { (!it.isHidden || unlockedHiddenShelf) && (it.sourceUrl.isNotBlank() || it.collectionName.equals("Web Novels", true)) }
+    }
+
+    // Aggregate top AO3/fandom/genre tags across visible library
+    val availableTags = remember(books, unlockedHiddenShelf) {
+        val counts = linkedMapOf<String, Int>()
+        books.filter { !it.isHidden || unlockedHiddenShelf }.forEach { b ->
+            b.tags.split(',').map { it.trim() }.filter { it.length in 2..36 }.forEach { tag ->
+                val existingKey = counts.keys.firstOrNull { it.equals(tag, ignoreCase = true) } ?: tag
+                counts[existingKey] = (counts[existingKey] ?: 0) + 1
+            }
+        }
+        counts.entries.sortedByDescending { it.value }.map { it.key }.take(28)
+    }
+
+    val filteredBooks = remember(books, searchQuery, selectedCollection, selectedTags, selectedSortMode, unlockedHiddenShelf) {
+        val rawTokens = searchQuery.trim().split(Regex("""\s+""")).filter { it.isNotBlank() }
+        val tagTokens = rawTokens
+            .filter { it.startsWith("#") || it.startsWith("tag:", ignoreCase = true) }
+            .map { it.removePrefix("#").removePrefix("tag:").removePrefix("TAG:").lowercase().trim() }
+            .filter { it.isNotBlank() }
+        val freeTokens = rawTokens
+            .filterNot { it.startsWith("#") || it.startsWith("tag:", ignoreCase = true) }
+            .joinToString(" ")
+            .lowercase()
+            .trim()
+
+        val matches = books.filter { book ->
             val hiddenAllowed = !book.isHidden || unlockedHiddenShelf
+            val isScraped = book.sourceUrl.isNotBlank() || book.collectionName.equals("Web Novels", true)
             val matchesCollection = when (selectedCollection) {
                 "All" -> hiddenAllowed
+                "Scraped" -> hiddenAllowed && isScraped
                 "Private Shelf" -> book.isHidden && unlockedHiddenShelf
                 else -> hiddenAllowed && book.collectionName.equals(selectedCollection, ignoreCase = true)
             }
-            val q = searchQuery.trim().lowercase()
-            val matchesQuery = q.isEmpty() ||
-                book.title.lowercase().contains(q) ||
-                book.author.lowercase().contains(q) ||
-                book.tags.lowercase().contains(q) ||
-                book.seriesName.lowercase().contains(q)
-            matchesCollection && matchesQuery
+            val bookTagsLower = book.tags.split(',').map { it.trim().lowercase() }.filter { it.isNotBlank() }
+            val matchesSelectedTags = selectedTags.isEmpty() || selectedTags.all { sel ->
+                bookTagsLower.any { it.contains(sel.lowercase()) }
+            }
+            val matchesTagQuery = tagTokens.isEmpty() || tagTokens.all { tt ->
+                bookTagsLower.any { it.contains(tt) }
+            }
+            val matchesQuery = freeTokens.isEmpty() ||
+                book.title.lowercase().contains(freeTokens) ||
+                book.author.lowercase().contains(freeTokens) ||
+                book.tags.lowercase().contains(freeTokens) ||
+                book.seriesName.lowercase().contains(freeTokens)
+            matchesCollection && matchesSelectedTags && matchesTagQuery && matchesQuery
+        }
+
+        when (selectedSortMode) {
+            LibrarySortMode.RECENT -> matches.sortedByDescending { it.lastReadTimestamp }
+            LibrarySortMode.TITLE -> matches.sortedBy { it.title.lowercase() }
+            LibrarySortMode.AUTHOR -> matches.sortedBy { it.author.lowercase() }
+            LibrarySortMode.WORDS_DESC -> matches.sortedByDescending { it.wordCount }
+            LibrarySortMode.WORDS_ASC -> matches.sortedBy { if (it.wordCount <= 0) Int.MAX_VALUE else it.wordCount }
+            LibrarySortMode.SIZE_DESC -> matches.sortedByDescending { it.fileSizeBytes }
+            LibrarySortMode.SIZE_ASC -> matches.sortedBy { if (it.fileSizeBytes <= 0L) Long.MAX_VALUE else it.fileSizeBytes }
+            LibrarySortMode.CHAPTERS -> matches.sortedByDescending { it.totalChapters }
+            LibrarySortMode.PROGRESS -> matches.sortedByDescending {
+                if (it.totalChapters > 0) (it.lastChapterIndex + 1).toFloat() / it.totalChapters else 0f
+            }
+            LibrarySortMode.NEWEST -> matches.sortedByDescending { it.addedAt }
         }
     }
 
@@ -218,6 +312,28 @@ fun LibraryScreen(
                     Text("${streakDays}d", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurface)
                 }
             }
+            // Always-accessible API Key shortcut
+            IconButton(
+                onClick = onOpenApiKeys,
+                modifier = Modifier.testTag("library_apikey_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Key,
+                    contentDescription = "Configure AI provider and API key",
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
+            // Rescan device storage / folders
+            IconButton(
+                onClick = { viewModel.startDeviceStorageScan() },
+                modifier = Modifier.testTag("library_scan_storage_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Refresh,
+                    contentDescription = "Scan storage for EPUB and PDF books",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
             // Always-accessible App Guide & Gestures button
             IconButton(
                 onClick = onOpenGuide,
@@ -265,6 +381,28 @@ fun LibraryScreen(
                 ) {
                     Icon(Icons.Rounded.Add, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(18.dp))
                     Text("Import", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        // Live Storage Scan or AO3 Auto-Tagging Banner
+        AnimatedVisibility(visible = isScanningStorage || autoTagStatus.isNotBlank()) {
+            Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 4.dp)
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(3.dp).clip(CircleShape))
+                    Text(
+                        text = if (isScanningStorage) storageScanProgress.ifBlank { "Scanning device storage for EPUB & PDF files…" } else autoTagStatus,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }
@@ -321,7 +459,7 @@ fun LibraryScreen(
                     decorationBox = { inner ->
                         Box(modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp)) {
                             if (searchQuery.isEmpty()) {
-                                Text("Search title, author, or tag…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("Search title, author, or #tag / tag:fandom…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             inner()
                         }
@@ -338,12 +476,12 @@ fun LibraryScreen(
             }
         }
 
-        // Calm Collections Filter Row
+        // Calm Collections Filter Row (includes Scraped & Fast Scan Folders)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 6.dp),
+                .padding(horizontal = 20.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -351,6 +489,19 @@ fun LibraryScreen(
                 selected = selectedCollection == "All",
                 onClick = { selectedCollection = "All" },
                 label = { Text("All (${books.count { !it.isHidden || unlockedHiddenShelf }})") }
+            )
+            FilterChip(
+                selected = selectedCollection == "Scraped",
+                onClick = { selectedCollection = "Scraped" },
+                label = { Text("Scraped ($scrapedCount)") },
+                modifier = Modifier.testTag("library_chip_scraped")
+            )
+            FilterChip(
+                selected = scanFolders.isNotEmpty(),
+                onClick = { showFoldersDialog = true },
+                leadingIcon = { Icon(Icons.Rounded.Folder, contentDescription = null, modifier = Modifier.size(14.dp)) },
+                label = { Text("Folders (${scanFolders.size})") },
+                modifier = Modifier.testTag("library_chip_folders")
             )
             collections.forEach { col ->
                 FilterChip(
@@ -374,6 +525,57 @@ fun LibraryScreen(
                 leadingIcon = { Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(14.dp)) },
                 label = { Text("New") }
             )
+        }
+
+        // Sort Options Row (incl. Word Length & File Size)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Rounded.Sort, contentDescription = "Sort books", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
+            LibrarySortMode.entries.forEach { mode ->
+                FilterChip(
+                    selected = selectedSortMode == mode,
+                    onClick = { selectedSortMode = mode },
+                    label = { Text(mode.label, style = MaterialTheme.typography.labelSmall) },
+                    modifier = Modifier.testTag("library_sort_${mode.name.lowercase()}")
+                )
+            }
+        }
+
+        // Clickable AO3-style Tag & Fandom Filter Chips
+        if (availableTags.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (selectedTags.isNotEmpty()) {
+                    FilterChip(
+                        selected = true,
+                        onClick = { selectedTags = emptySet() },
+                        leadingIcon = { Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(12.dp)) },
+                        label = { Text("Clear (${selectedTags.size})", style = MaterialTheme.typography.labelSmall) }
+                    )
+                }
+                availableTags.forEach { tag ->
+                    val isSelected = selectedTags.contains(tag)
+                    FilterChip(
+                        selected = isSelected,
+                        onClick = {
+                            selectedTags = if (isSelected) selectedTags - tag else selectedTags + tag
+                        },
+                        label = { Text("#$tag", style = MaterialTheme.typography.labelSmall) }
+                    )
+                }
+            }
         }
 
         // Main Scrollable Shelf
@@ -422,6 +624,68 @@ fun LibraryScreen(
                 Spacer(Modifier.height(16.dp))
             }
         }
+    }
+
+    // Fast Scan Folders Manager Dialog
+    if (showFoldersDialog) {
+        AlertDialog(
+            onDismissRequest = { showFoldersDialog = false },
+            title = { Text("Book Scan Folders") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Add one or more folders containing your EPUB or PDF files so Lumina can import and tag them much faster without scanning your whole phone.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (scanFolders.isEmpty()) {
+                        Text("No custom folders added yet.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    } else {
+                        scanFolders.forEach { uriStr ->
+                            val friendly = remember(uriStr) {
+                                runCatching { Uri.parse(uriStr).lastPathSegment?.substringAfterLast(':').orEmpty() }.getOrDefault(uriStr)
+                                    .ifBlank { uriStr }
+                            }
+                            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Rounded.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(friendly, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                IconButton(onClick = { viewModel.removeScanFolderUri(uriStr) }) {
+                                    Icon(Icons.Rounded.Delete, contentDescription = "Remove folder", modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = { folderPicker.launch(null) },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f).testTag("folders_add_button")
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Add Folder")
+                        }
+                        if (scanFolders.isNotEmpty()) {
+                            TextButton(onClick = { viewModel.clearScanFolders() }) {
+                                Text("Clear")
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    viewModel.startDeviceStorageScan(forceFullDevice = scanFolders.isEmpty())
+                    showFoldersDialog = false
+                }) {
+                    Text(if (scanFolders.isNotEmpty()) "Scan Folders" else "Full Scan")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showFoldersDialog = false }) { Text("Close") }
+            }
+        )
     }
 
     // New Collection Dialog
@@ -711,6 +975,38 @@ private fun BookGridCard(
             ) {
                 Text(book.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(book.author, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val metaParts = buildList {
+                    if (book.wordCount > 0) add(DeviceLibraryScanner.formatWordCount(book.wordCount))
+                    if (book.fileSizeBytes > 0L) add(DeviceLibraryScanner.formatFileSize(book.fileSizeBytes))
+                }
+                if (metaParts.isNotEmpty()) {
+                    Text(
+                        metaParts.joinToString(" · "),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
+                    )
+                }
+                val topTag = remember(book.tags) {
+                    book.tags.split(',').map { it.trim() }.firstOrNull {
+                        it.isNotBlank() && !it.equals("EPUB", true) && !it.equals("PDF", true) && !it.equals("Imported", true)
+                    }
+                }
+                if (!topTag.isNullOrBlank()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            "#$topTag",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
                 Spacer(Modifier.height(2.dp))
                 LinearProgressIndicator(
                     progress = { progress },

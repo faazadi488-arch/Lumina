@@ -95,6 +95,14 @@ data class ReaderSettings(
     val appLockSalt: String = "",
     val hasSeenOnboarding: Boolean = false,
     val gesturesEnabled: Boolean = true,
+    val infiniteChapterScroll: Boolean = true,
+    val ttsAutoNextChapter: Boolean = true,
+    val scrapeNoDelay: Boolean = false,
+    val scrapeRandomDelay: Boolean = true,
+    val scrapeMinDelayMs: Int = 400,
+    val scrapeMaxDelayMs: Int = 1400,
+    val scrapeInBackground: Boolean = true,
+    val libraryScanFolders: String = "", // newline-separated SAF tree URIs
 )
 
 class ReaderSettingsStore(private val context: Context) {
@@ -147,6 +155,14 @@ class ReaderSettingsStore(private val context: Context) {
         val APP_LOCK_SALT = stringPreferencesKey("app_lock_salt")
         val HAS_SEEN_ONBOARDING = booleanPreferencesKey("has_seen_onboarding")
         val GESTURES_ENABLED = booleanPreferencesKey("gestures_enabled")
+        val INFINITE_CHAPTER_SCROLL = booleanPreferencesKey("infinite_chapter_scroll")
+        val TTS_AUTO_NEXT_CHAPTER = booleanPreferencesKey("tts_auto_next_chapter")
+        val SCRAPE_NO_DELAY = booleanPreferencesKey("scrape_no_delay")
+        val SCRAPE_RANDOM_DELAY = booleanPreferencesKey("scrape_random_delay")
+        val SCRAPE_MIN_DELAY_MS = intPreferencesKey("scrape_min_delay_ms")
+        val SCRAPE_MAX_DELAY_MS = intPreferencesKey("scrape_max_delay_ms")
+        val SCRAPE_IN_BACKGROUND = booleanPreferencesKey("scrape_in_background")
+        val LIBRARY_SCAN_FOLDERS = stringPreferencesKey("library_scan_folders")
     }
 
     val settingsFlow: Flow<ReaderSettings> = context.luminaPrefs.data.map { p ->
@@ -199,6 +215,14 @@ class ReaderSettingsStore(private val context: Context) {
             appLockSalt = p[Keys.APP_LOCK_SALT] ?: "",
             hasSeenOnboarding = p[Keys.HAS_SEEN_ONBOARDING] ?: false,
             gesturesEnabled = p[Keys.GESTURES_ENABLED] ?: true,
+            infiniteChapterScroll = p[Keys.INFINITE_CHAPTER_SCROLL] ?: true,
+            ttsAutoNextChapter = p[Keys.TTS_AUTO_NEXT_CHAPTER] ?: true,
+            scrapeNoDelay = p[Keys.SCRAPE_NO_DELAY] ?: false,
+            scrapeRandomDelay = p[Keys.SCRAPE_RANDOM_DELAY] ?: true,
+            scrapeMinDelayMs = p[Keys.SCRAPE_MIN_DELAY_MS] ?: 400,
+            scrapeMaxDelayMs = p[Keys.SCRAPE_MAX_DELAY_MS] ?: 1400,
+            scrapeInBackground = p[Keys.SCRAPE_IN_BACKGROUND] ?: true,
+            libraryScanFolders = p[Keys.LIBRARY_SCAN_FOLDERS] ?: "",
         )
     }
 
@@ -253,6 +277,14 @@ class ReaderSettingsStore(private val context: Context) {
                 appLockSalt = p[Keys.APP_LOCK_SALT] ?: "",
                 hasSeenOnboarding = p[Keys.HAS_SEEN_ONBOARDING] ?: false,
                 gesturesEnabled = p[Keys.GESTURES_ENABLED] ?: true,
+                infiniteChapterScroll = p[Keys.INFINITE_CHAPTER_SCROLL] ?: true,
+                ttsAutoNextChapter = p[Keys.TTS_AUTO_NEXT_CHAPTER] ?: true,
+                scrapeNoDelay = p[Keys.SCRAPE_NO_DELAY] ?: false,
+                scrapeRandomDelay = p[Keys.SCRAPE_RANDOM_DELAY] ?: true,
+                scrapeMinDelayMs = p[Keys.SCRAPE_MIN_DELAY_MS] ?: 400,
+                scrapeMaxDelayMs = p[Keys.SCRAPE_MAX_DELAY_MS] ?: 1400,
+                scrapeInBackground = p[Keys.SCRAPE_IN_BACKGROUND] ?: true,
+                libraryScanFolders = p[Keys.LIBRARY_SCAN_FOLDERS] ?: "",
             )
             val next = transform(current)
             p[Keys.APP_APPEARANCE] = next.appAppearance
@@ -303,6 +335,14 @@ class ReaderSettingsStore(private val context: Context) {
             p[Keys.APP_LOCK_SALT] = next.appLockSalt
             p[Keys.HAS_SEEN_ONBOARDING] = next.hasSeenOnboarding
             p[Keys.GESTURES_ENABLED] = next.gesturesEnabled
+            p[Keys.INFINITE_CHAPTER_SCROLL] = next.infiniteChapterScroll
+            p[Keys.TTS_AUTO_NEXT_CHAPTER] = next.ttsAutoNextChapter
+            p[Keys.SCRAPE_NO_DELAY] = next.scrapeNoDelay
+            p[Keys.SCRAPE_RANDOM_DELAY] = next.scrapeRandomDelay
+            p[Keys.SCRAPE_MIN_DELAY_MS] = next.scrapeMinDelayMs.coerceIn(0, 5000)
+            p[Keys.SCRAPE_MAX_DELAY_MS] = next.scrapeMaxDelayMs.coerceIn(next.scrapeMinDelayMs.coerceIn(0, 5000), 10000)
+            p[Keys.SCRAPE_IN_BACKGROUND] = next.scrapeInBackground
+            p[Keys.LIBRARY_SCAN_FOLDERS] = next.libraryScanFolders
         }
     }
 

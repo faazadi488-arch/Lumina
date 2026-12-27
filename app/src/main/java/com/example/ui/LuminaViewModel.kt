@@ -24,8 +24,15 @@ import com.example.data.ScraperJobEntity
 import com.example.data.SiteProfileEntity
 import com.example.data.VocabEntity
 import com.example.engine.AmbientSoundPlayer
+import com.example.engine.AppErrorDiagnostics
+import com.example.engine.AppErrorReport
+import com.example.engine.DeviceLibraryScanner
 import com.example.engine.EpubEngine
 import com.example.engine.GlowingTtsEngine
+import com.example.engine.PendingScrapeTask
+import com.example.engine.ScrapeForegroundService
+import com.example.engine.ScrapeJobCoordinator
+import com.example.engine.ScrapeSpeedConfig
 import com.example.engine.ScraperPreview
 import com.example.engine.TtsUiState
 import com.example.engine.WebNovelScraper
@@ -48,7 +55,8 @@ data class ReaderSessionState(
     val preloadedNextChapter: ChapterEntity? = null,
     val highlights: List<HighlightEntity> = emptyList(),
     val glossary: List<GlossaryEntryEntity> = emptyList(),
-    val translationMap: Map<Int, String> = emptyMap(), // paragraphIndex -> translated text
+    val translationMap: Map<Int, String> = emptyMap(), // paragraphIndex -> translated text (current chapter)
+    val chapterTranslations: Map<Pair<Int, Int>, String> = emptyMap(), // (chapterIndex, paragraphIndex) -> translated text
     val translationNotice: String = "",
     val activeSummary: String = "",
     val isTranslating: Boolean = false,
@@ -103,8 +111,22 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
     private val _scraperProgressText = MutableStateFlow("")
     val scraperProgressText: StateFlow<String> = _scraperProgressText.asStateFlow()
 
+    val queuedScrapeNovels: StateFlow<List<PendingScrapeTask>> = ScrapeJobCoordinator.queuedNovels
+
     private val _pendingBrowserUrl = MutableStateFlow<String?>(null)
     val pendingBrowserUrl: StateFlow<String?> = _pendingBrowserUrl.asStateFlow()
+
+    private val _pendingStudioTab = MutableStateFlow<Int?>(null)
+    val pendingStudioTab: StateFlow<Int?> = _pendingStudioTab.asStateFlow()
+
+    private val _errorDialog = MutableStateFlow<AppErrorReport?>(null)
+    val errorDialog: StateFlow<AppErrorReport?> = _errorDialog.asStateFlow()
+
+    private val _isScanningStorage = MutableStateFlow(false)
+    val isScanningStorage: StateFlow<Boolean> = _isScanningStorage.asStateFlow()
+
+    private val _storageScanProgress = MutableStateFlow("")
+    val storageScanProgress: StateFlow<String> = _storageScanProgress.asStateFlow()
 
     private val _crossBookResults = MutableStateFlow<List<Pair<BookEntity, ChapterEntity>>>(emptyList())
     val crossBookResults: StateFlow<List<Pair<BookEntity, ChapterEntity>>> = _crossBookResults.asStateFlow()
@@ -112,11 +134,16 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
     private val _unlockedHiddenShelf = MutableStateFlow(false)
     val unlockedHiddenShelf: StateFlow<Boolean> = _unlockedHiddenShelf.asStateFlow()
 
-    val ttsEngine = GlowingTtsEngine(application, viewModelScope) {
-        // Auto-advance to next chapter when TTS finishes the current chapter
+    val ttsEngine: GlowingTtsEngine = GlowingTtsEngine(application, viewModelScope) {
+        // Seamless auto-advance to next chapter when TTS finishes the chapter it is currently reading
         val rs = _readerState.value
-        if (rs.currentChapterIndex + 1 < rs.chapters.size) {
-            selectChapter(rs.currentChapterIndex + 1, autoStartTts = true)
+        val nextIdx = ttsEngine.state.value.chapterIndex + 1
+        if (settings.value.ttsAutoNextChapter && nextIdx < rs.chapters.size) {
+            val nextChapter = rs.chapters[nextIdx]
+            selectChapter(nextIdx, autoStartTts = true)
+            showToast("Continuing to ${nextChapter.title}")
+        } else {
+            ttsEngine.pause()
         }
     }
     val ttsState: StateFlow<TtsUiState> = ttsEngine.state
@@ -128,6 +155,7 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
     private var readerHighlightsJob: Job? = null
     private var readerGlossaryJob: Job? = null
     private var activeScraperJob: Job? = null
+    private var lastLoadedChapterId: Long? = null
     private var sharedCookies: String = ""
     private var sharedUserAgent: String = ""
 
@@ -144,7 +172,8 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
                     autoSkipClutter = s.ttsAutoSkipClutter,
                     autoRewindSeconds = s.ttsAutoRewindSeconds,
                     densityAdjust = s.ttsDensitySpeedAdjust,
-                    pronunciationRules = pronunciationRules.value
+                    pronunciationRules = pronunciationRules.value,
+                    autoNextChapter = s.ttsAutoNextChapter
                 )
             }
         }
@@ -158,8 +187,37 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
                     autoSkipClutter = s.ttsAutoSkipClutter,
                     autoRewindSeconds = s.ttsAutoRewindSeconds,
                     densityAdjust = s.ttsDensitySpeedAdjust,
-                    pronunciationRules = rules
+                    pronunciationRules = rules,
+                    autoNextChapter = s.ttsAutoNextChapter
                 )
+            }
+        }
+        viewModelScope.launch {
+            ScrapeJobCoordinator.isBusy.collect { busy ->
+                _isScraperBusy.value = busy
+            }
+        }
+        viewModelScope.launch {
+            ScrapeJobCoordinator.progressText.collect { text ->
+                if (text.isNotBlank() || !ScrapeJobCoordinator.isBusy.value) {
+                    _scraperProgressText.value = text
+                }
+            }
+        }
+        viewModelScope.launch {
+            ScrapeJobCoordinator.lastResultMessage.collect { msg ->
+                if (!msg.isNullOrBlank()) {
+                    showToast(msg)
+                    ScrapeJobCoordinator.consumeResultMessage()
+                }
+            }
+        }
+        viewModelScope.launch {
+            ScrapeJobCoordinator.lastErrorReport.collect { report ->
+                if (report != null) {
+                    _errorDialog.value = report
+                    ScrapeJobCoordinator.consumeErrorReport()
+                }
             }
         }
     }
@@ -170,6 +228,105 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
 
     fun clearToast() {
         _toastMessage.value = null
+    }
+
+    fun showError(report: AppErrorReport) {
+        _errorDialog.value = report
+    }
+
+    fun dismissError() {
+        _errorDialog.value = null
+    }
+
+    fun queueOpenStudioTab(tabIndex: Int) {
+        _pendingStudioTab.value = tabIndex
+    }
+
+    fun consumePendingStudioTab(): Int? {
+        val t = _pendingStudioTab.value
+        _pendingStudioTab.value = null
+        return t
+    }
+
+    fun addScanFolderUri(uri: Uri) {
+        val uriStr = uri.toString()
+        val current = settings.value.libraryScanFolders.lines().map { it.trim() }.filter { it.isNotBlank() }
+        if (current.contains(uriStr)) {
+            showToast("Folder is already added")
+            return
+        }
+        val next = (current + uriStr).joinToString("\n")
+        viewModelScope.launch {
+            settingsStore.update { it.copy(libraryScanFolders = next) }
+            showToast("Folder added — scanning now for speed!")
+            startDeviceStorageScan(forceFullDevice = false)
+        }
+    }
+
+    fun removeScanFolderUri(uriStr: String) {
+        val next = settings.value.libraryScanFolders.lines()
+            .map { it.trim() }
+            .filter { it.isNotBlank() && it != uriStr }
+            .joinToString("\n")
+        viewModelScope.launch {
+            settingsStore.update { it.copy(libraryScanFolders = next) }
+        }
+    }
+
+    fun clearScanFolders() {
+        viewModelScope.launch {
+            settingsStore.update { it.copy(libraryScanFolders = "") }
+            showToast("Cleared custom scan folders")
+        }
+    }
+
+    fun startDeviceStorageScan(forceFullDevice: Boolean = false) {
+        if (_isScanningStorage.value) return
+        val folders = settings.value.libraryScanFolders.lines().map { it.trim() }.filter { it.isNotBlank() }
+        val useCustom = folders.isNotEmpty() && !forceFullDevice
+        val hasAllFiles = DeviceLibraryScanner.hasStoragePermission(getApplication())
+        if (!useCustom && !hasAllFiles) {
+            return
+        }
+        _isScanningStorage.value = true
+        _storageScanProgress.value = if (useCustom) "Scanning ${folders.size} selected folder(s)…" else "Scanning device storage…"
+        viewModelScope.launch {
+            try {
+                val (added, updated) = if (useCustom) {
+                    DeviceLibraryScanner.scanCustomFolders(
+                        context = getApplication(),
+                        folderUriStrings = folders,
+                        repository = repository,
+                        existingBooks = books.value,
+                        onProgress = { msg -> _storageScanProgress.value = msg }
+                    )
+                } else {
+                    DeviceLibraryScanner.scanDeviceStorage(
+                        context = getApplication(),
+                        repository = repository,
+                        existingBooks = books.value,
+                        onProgress = { msg -> _storageScanProgress.value = msg }
+                    )
+                }
+                if (added > 0 || updated > 0) {
+                    showToast("Found $added new book(s) · tagged/updated $updated EPUB(s)")
+                } else {
+                    showToast("Storage scan complete — library is up to date")
+                }
+            } catch (e: Exception) {
+                showError(
+                    AppErrorReport(
+                        title = "Storage Scan Failed",
+                        reason = "Could not finish scanning your folders for EPUB & PDF files.",
+                        suggestion = "Make sure storage permission is granted or add your book folder directly in Library → Folders.",
+                        details = e.localizedMessage.orEmpty()
+                    )
+                )
+            } finally {
+                _isScanningStorage.value = false
+                _storageScanProgress.value = ""
+            }
+        }
     }
 
     fun updateSharedBrowserSession(cookies: String, userAgent: String) {
@@ -193,6 +350,7 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
         readerHighlightsJob?.cancel()
         readerGlossaryJob?.cancel()
 
+        lastLoadedChapterId = null
         _readerState.value = ReaderSessionState()
         ttsEngine.pause()
 
@@ -222,9 +380,12 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
                     preloadedNextChapter = nextCh,
                     activeSummary = ch?.summary.orEmpty()
                 )
-                if (ch != null) {
+                // Only load paragraphs into TTS on initial open or when the active chapter ID changes
+                // (prevents Room re-emissions from resetting active playback mid-chapter).
+                if (ch != null && lastLoadedChapterId != ch.id && !ttsEngine.state.value.isPlaying) {
+                    lastLoadedChapterId = ch.id
                     val paragraphs = splitParagraphs(ch.content)
-                    ttsEngine.loadParagraphs(paragraphs, _readerState.value.book?.lastParagraphIndex ?: 0)
+                    ttsEngine.loadParagraphs(paragraphs, _readerState.value.book?.lastParagraphIndex ?: 0, safeIdx)
                 }
             }
         }
@@ -275,6 +436,7 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
         val rs = _readerState.value
         val ch = rs.chapters.getOrNull(index) ?: return
         val nextCh = rs.chapters.getOrNull(index + 1)
+        lastLoadedChapterId = ch.id
         _readerState.value = rs.copy(
             currentChapterIndex = index,
             preloadedNextChapter = nextCh,
@@ -282,8 +444,11 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
             activeSummary = ch.summary
         )
         val paragraphs = splitParagraphs(ch.content)
-        ttsEngine.loadParagraphs(paragraphs, 0)
-        if (autoStartTts) ttsEngine.playFrom(0)
+        if (autoStartTts) {
+            ttsEngine.loadAndPlayFrom(paragraphs, 0, index)
+        } else {
+            ttsEngine.loadParagraphs(paragraphs, 0, index)
+        }
         rs.book?.let { b ->
             viewModelScope.launch {
                 repository.updateProgress(b.id, index, 0, 0)
@@ -291,11 +456,55 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun saveParagraphProgress(paragraphIndex: Int) {
+    /**
+     * Starts TTS from a specific paragraph inside any loaded chapter (e.g. inside Infinite Scroll)
+     * without resetting the scroll view or dropping loaded chapters.
+     */
+    fun playChapterParagraph(chapterIndex: Int, paragraphIndex: Int) {
+        val rs = _readerState.value
+        val ch = rs.chapters.getOrNull(chapterIndex) ?: return
+        lastLoadedChapterId = ch.id
+        val paragraphs = splitParagraphs(ch.content)
+        ttsEngine.loadAndPlayFrom(paragraphs, paragraphIndex, chapterIndex)
+        if (rs.currentChapterIndex != chapterIndex) {
+            _readerState.value = rs.copy(
+                currentChapterIndex = chapterIndex,
+                preloadedNextChapter = rs.chapters.getOrNull(chapterIndex + 1),
+                activeSummary = ch.summary
+            )
+        }
+        rs.book?.let { b ->
+            viewModelScope.launch {
+                repository.updateProgress(b.id, chapterIndex, paragraphIndex, 0)
+            }
+        }
+    }
+
+    /**
+     * Silently updates active chapter metadata & saved reading progress as the user scrolls
+     * past chapter boundaries in Infinite Scroll mode — without interrupting active TTS playback.
+     */
+    fun syncActiveChapterFromScroll(chapterIndex: Int) {
+        val rs = _readerState.value
+        if (chapterIndex == rs.currentChapterIndex) return
+        val ch = rs.chapters.getOrNull(chapterIndex) ?: return
+        _readerState.value = rs.copy(
+            currentChapterIndex = chapterIndex,
+            preloadedNextChapter = rs.chapters.getOrNull(chapterIndex + 1),
+            activeSummary = ch.summary
+        )
+        rs.book?.let { b ->
+            viewModelScope.launch {
+                repository.updateProgress(b.id, chapterIndex, 0, 0)
+            }
+        }
+    }
+
+    fun saveParagraphProgress(paragraphIndex: Int, chapterIndex: Int = _readerState.value.currentChapterIndex) {
         val rs = _readerState.value
         val b = rs.book ?: return
         viewModelScope.launch {
-            repository.updateProgress(b.id, rs.currentChapterIndex, paragraphIndex, 0)
+            repository.updateProgress(b.id, chapterIndex, paragraphIndex, 0)
         }
     }
 
@@ -326,14 +535,24 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun translateParagraph(paragraphIndex: Int, text: String, targetLang: String = settings.value.targetTranslationLang) {
+    fun translateParagraph(
+        paragraphIndex: Int,
+        text: String,
+        targetLang: String = settings.value.targetTranslationLang,
+        chapterIndex: Int = _readerState.value.currentChapterIndex,
+    ) {
         viewModelScope.launch {
             _readerState.value = _readerState.value.copy(isTranslating = true)
             when (val res = repository.aiRepository.translatePassage(text, targetLang)) {
                 is AiResult.Success -> {
-                    val nextMap = _readerState.value.translationMap + (paragraphIndex to res.data)
-                    _readerState.value = _readerState.value.copy(
+                    val cur = _readerState.value
+                    val nextMap = if (chapterIndex == cur.currentChapterIndex) {
+                        cur.translationMap + (paragraphIndex to res.data)
+                    } else cur.translationMap
+                    val nextChapterMap = cur.chapterTranslations + ((chapterIndex to paragraphIndex) to res.data)
+                    _readerState.value = cur.copy(
                         translationMap = nextMap,
+                        chapterTranslations = nextChapterMap,
                         translationNotice = if (res.isPlaceholder) repository.aiRepository.statusNotice else "",
                         isTranslating = false
                     )
@@ -366,29 +585,51 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    val autoTagStatus: StateFlow<String> = repository.autoTagStatus
+
     fun autoTagBook(book: BookEntity) {
         viewModelScope.launch {
-            val ch = repository.getChapter(book.id, 0)
-            when (val res = repository.aiRepository.suggestBookTags(book.title, book.author, ch?.content?.take(600).orEmpty())) {
-                is AiResult.Success -> {
-                    val merged = (book.tags.split(",").map { it.trim() } + res.data)
-                        .filter { it.isNotBlank() }.distinct().joinToString(", ")
-                    repository.updateBookTags(book.id, merged)
-                    showToast("Smart tags updated")
+            val allCh = repository.getChaptersForBook(book.id)
+            val ao3 = com.example.engine.Ao3AutoTagger.analyzeAndTag(book, allCh)
+            val mergedSet = linkedSetOf<String>()
+            ao3.allTags.forEach { if (it.isNotBlank()) mergedSet.add(it) }
+
+            val aiEnabled = repository.aiRepository.isLiveAiEnabled
+            if (aiEnabled) {
+                val sample = allCh.take(2).joinToString("\n") { it.content.take(700) }
+                when (val res = repository.aiRepository.suggestBookTags(book.title, book.author, sample)) {
+                    is AiResult.Success -> {
+                        res.data.forEach { tag ->
+                            if (mergedSet.none { it.equals(tag, ignoreCase = true) }) mergedSet.add(tag)
+                        }
+                        showToast("Assigned ${mergedSet.size} AO3 + AI tags to \"${book.title}\"")
+                    }
+                    is AiResult.Error -> {
+                        showToast("Assigned ${mergedSet.size} AO3 tags (AI skipped: ${res.message})")
+                    }
                 }
-                is AiResult.Error -> showToast(res.message)
+            } else {
+                showToast("Assigned ${mergedSet.size} AO3-style tags to \"${book.title}\"")
             }
+            repository.updateBookTags(book.id, mergedSet.joinToString(", "))
         }
     }
 
-    fun addHighlight(paragraphIndex: Int, text: String, note: String, colorIndex: Int, isBookmark: Boolean = false) {
+    fun addHighlight(
+        paragraphIndex: Int,
+        text: String,
+        note: String,
+        colorIndex: Int,
+        isBookmark: Boolean = false,
+        chapterIndex: Int = _readerState.value.currentChapterIndex,
+    ) {
         val rs = _readerState.value
         val b = rs.book ?: return
         viewModelScope.launch {
             repository.addHighlight(
                 HighlightEntity(
                     bookId = b.id,
-                    chapterIndex = rs.currentChapterIndex,
+                    chapterIndex = chapterIndex,
                     paragraphIndex = paragraphIndex,
                     selectedText = text,
                     note = note,
@@ -618,9 +859,62 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
             }.onFailure { err ->
                 _scraperPreview.value = null
                 _scraperProgressText.value = ""
-                showToast("Preview error: ${err.localizedMessage}")
+                showError(AppErrorDiagnostics.diagnoseWebExtraction(url = url.trim(), error = err))
             }
             _isScraperBusy.value = false
+        }
+    }
+
+    private fun currentSpeedConfig(): ScrapeSpeedConfig {
+        val s = settings.value
+        return ScrapeSpeedConfig(
+            noDelay = s.scrapeNoDelay,
+            randomDelay = s.scrapeRandomDelay,
+            minDelayMs = s.scrapeMinDelayMs,
+            maxDelayMs = s.scrapeMaxDelayMs
+        )
+    }
+
+    private fun launchScrapeBatch(
+        tasks: List<PendingScrapeTask>,
+        onSingleBookSaved: ((Long) -> Unit)? = null,
+    ) {
+        if (tasks.isEmpty()) return
+        val runBg = settings.value.scrapeInBackground
+        if (runBg && ScrapeForegroundService.startBatch(getApplication(), tasks)) {
+            if (onSingleBookSaved != null && tasks.size == 1) {
+                viewModelScope.launch {
+                    ScrapeJobCoordinator.lastCompletedBookId.collect { id ->
+                        if (id != null) {
+                            ScrapeJobCoordinator.consumeCompletedBookId()
+                            onSingleBookSaved(id)
+                            return@collect
+                        }
+                    }
+                }
+            }
+            if (tasks.size > 1) {
+                showToast("Scraping ${tasks.size} novels in background…")
+            }
+            return
+        }
+        // Fallback: run directly in ViewModel scope (still supports Stop & Save + Downloads/Lumina export!)
+        activeScraperJob?.cancel()
+        val label = if (tasks.size == 1) tasks.first().title else "${tasks.size} novels"
+        val totalEst = tasks.sumOf {
+            if (it.mode == PendingScrapeTask.Mode.AUTO_BROWSER) it.chapterLinks.size.coerceAtLeast(1)
+            else (it.endChapter - it.startChapter + 1).coerceAtLeast(1)
+        }
+        ScrapeJobCoordinator.markStarted(label, totalEst, tasks.size)
+        activeScraperJob = viewModelScope.launch {
+            val (_, _, lastBookId) = ScrapeForegroundService.runBatch(
+                context = getApplication(),
+                repository = repository,
+                tasks = tasks
+            )
+            if (onSingleBookSaved != null && tasks.size == 1 && lastBookId != null) {
+                onSingleBookSaved(lastBookId)
+            }
         }
     }
 
@@ -634,105 +928,113 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
         wifiOnly: Boolean,
     ) {
         if (url.isBlank()) return
-        activeScraperJob?.cancel()
-        activeScraperJob = viewModelScope.launch {
-            _isScraperBusy.value = true
-            val jobId = repository.upsertScraperJob(
-                ScraperJobEntity(
-                    title = title.ifBlank { "Web Novel" },
-                    author = author.ifBlank { "Web Novel" },
-                    sourceUrl = url.trim(),
-                    mirrorUrl = mirrorUrl.trim(),
-                    startChapter = startChapter,
-                    endChapter = endChapter,
-                    status = "RUNNING",
-                    cookiesHeader = sharedCookies,
-                    userAgent = sharedUserAgent,
-                    wifiOnly = wifiOnly
-                )
-            )
-            val res = WebNovelScraper.scrapeChapters(
-                startUrl = url.trim(),
-                mirrorUrl = mirrorUrl.trim(),
-                startChapter = startChapter,
-                endChapter = endChapter,
-                cookies = sharedCookies,
-                userAgent = sharedUserAgent
-            ) { done, total, currentTitle ->
-                _scraperProgressText.value = "[$done/$total] $currentTitle"
-            }
-            res.onSuccess { chapters ->
-                val finalTitle = title.ifBlank { _scraperPreview.value?.title ?: "Web Novel" }
-                val finalAuthor = author.ifBlank { _scraperPreview.value?.author ?: "Web Novel" }
-                val cover = EpubEngine.generateMinimalistCover(getApplication(), finalTitle, finalAuthor)
-                val book = BookEntity(
-                    title = finalTitle,
-                    author = finalAuthor,
-                    tags = "Web Novel",
-                    collectionName = "Web Novels",
-                    sourceUrl = url.trim(),
-                    mirrorUrl = mirrorUrl.trim(),
-                    lastDownloadedChapter = endChapter,
-                    coverPath = cover,
-                    contentHash = EpubEngine.computeSha256(finalTitle + "|" + chapters.firstOrNull()?.content.orEmpty())
-                )
-                val epubRes = EpubEngine.writeEpubFile(getApplication(), book, chapters)
-                val (bookId, _) = repository.saveBookWithChapters(
-                    book.copy(filePath = epubRes.getOrNull()?.absolutePath.orEmpty()),
-                    chapters,
-                    skipIfDuplicateHash = false
-                )
-                repository.updateScraperJob(
-                    ScraperJobEntity(
-                        id = jobId,
-                        title = finalTitle,
-                        author = finalAuthor,
-                        sourceUrl = url.trim(),
-                        mirrorUrl = mirrorUrl.trim(),
-                        startChapter = startChapter,
-                        endChapter = endChapter,
-                        lastCompletedChapter = chapters.size,
-                        totalDetected = chapters.size,
-                        status = "COMPLETED",
-                        targetBookId = bookId,
-                        updatedAt = System.currentTimeMillis()
-                    )
-                )
-                showToast("Compiled \"${finalTitle}\" (${chapters.size} chapters)")
-                _scraperProgressText.value = ""
-            }.onFailure { err ->
-                repository.updateScraperJob(
-                    ScraperJobEntity(
-                        id = jobId,
-                        title = title.ifBlank { "Web Novel" },
-                        sourceUrl = url.trim(),
-                        mirrorUrl = mirrorUrl.trim(),
-                        startChapter = startChapter,
-                        endChapter = endChapter,
-                        status = "FAILED",
-                        lastError = err.localizedMessage.orEmpty(),
-                        updatedAt = System.currentTimeMillis()
-                    )
-                )
-                showToast("Scrape failed: ${err.localizedMessage}")
-                _scraperProgressText.value = ""
-            }
-            _isScraperBusy.value = false
-        }
+        val task = PendingScrapeTask(
+            mode = PendingScrapeTask.Mode.RANGE,
+            sourceUrl = url.trim(),
+            mirrorUrl = mirrorUrl.trim(),
+            title = title.ifBlank { _scraperPreview.value?.title ?: "Web Novel" },
+            author = author.ifBlank { _scraperPreview.value?.author ?: "Web Novel" },
+            startChapter = startChapter,
+            endChapter = endChapter,
+            cookies = sharedCookies,
+            userAgent = sharedUserAgent,
+            wifiOnly = wifiOnly,
+            speedConfig = currentSpeedConfig(),
+            runInBackground = settings.value.scrapeInBackground
+        )
+        launchScrapeBatch(listOf(task))
     }
 
+    /**
+     * Gracefully stops any active scrape (in-app or background service) and compiles
+     * all chapters scraped so far into an EPUB saved to the Library & Downloads/Lumina.
+     */
     fun cancelActiveScrape() {
-        activeScraperJob?.cancel()
-        activeScraperJob = null
-        _isScraperBusy.value = false
-        _scraperProgressText.value = ""
-        showToast("Download cancelled")
+        ScrapeForegroundService.requestStop(getApplication())
+        showToast("Stopping & saving all chapters scraped so far…")
+    }
+
+    fun addBrowserNovelToBatchQueue(
+        sourceUrl: String,
+        title: String,
+        author: String,
+        chapterLinks: List<Pair<String, String>>,
+        tocUrl: String? = null,
+        firstChapterUrl: String? = null,
+    ) {
+        if (sourceUrl.isBlank()) return
+        val task = PendingScrapeTask(
+            mode = PendingScrapeTask.Mode.AUTO_BROWSER,
+            sourceUrl = sourceUrl.trim(),
+            title = title.trim().ifBlank { "Web Novel" },
+            author = author.trim().ifBlank { "Web Novel" },
+            chapterLinks = chapterLinks,
+            tocUrl = tocUrl,
+            firstChapterUrl = firstChapterUrl,
+            cookies = sharedCookies,
+            userAgent = sharedUserAgent,
+            speedConfig = currentSpeedConfig(),
+            runInBackground = settings.value.scrapeInBackground
+        )
+        ScrapeJobCoordinator.addToBatchQueue(task)
+        showToast("Added \"${task.title}\" to batch queue (${ScrapeJobCoordinator.queuedNovels.value.size} queued)")
+    }
+
+    fun removeFromBatchQueue(taskId: String) {
+        ScrapeJobCoordinator.removeFromBatchQueue(taskId)
+    }
+
+    fun clearBatchQueue() {
+        ScrapeJobCoordinator.clearBatchQueue()
+    }
+
+    fun startBatchScrapeQueue() {
+        val current = ScrapeJobCoordinator.queuedNovels.value
+        if (current.isEmpty()) {
+            showToast("Batch queue is empty")
+            return
+        }
+        val speed = currentSpeedConfig()
+        val bg = settings.value.scrapeInBackground
+        val updated = current.map { it.copy(speedConfig = speed, runInBackground = bg) }
+        ScrapeJobCoordinator.clearBatchQueue()
+        launchScrapeBatch(updated)
+    }
+
+    fun scrapeMultipleUrlsTogether(rawUrls: String, startChapter: Int = 1, endChapter: Int = 25) {
+        val urls = rawUrls.lines().map { it.trim() }.filter { it.startsWith("http://") || it.startsWith("https://") }.distinct()
+        if (urls.isEmpty()) {
+            showToast("Paste at least one valid novel URL per line")
+            return
+        }
+        val speed = currentSpeedConfig()
+        val bg = settings.value.scrapeInBackground
+        val tasks = urls.mapIndexed { idx, u ->
+            val slugTitle = runCatching {
+                val seg = java.net.URI(u).path.trim('/').split('/').lastOrNull { it.isNotBlank() && it != "chapters" && it != "toc" }.orEmpty()
+                seg.replace(Regex("""[-_]+"""), " ").replaceFirstChar { it.uppercase() }.take(60)
+            }.getOrDefault("").ifBlank { "Novel ${idx + 1}" }
+            PendingScrapeTask(
+                mode = PendingScrapeTask.Mode.RANGE,
+                sourceUrl = u,
+                title = slugTitle,
+                author = "Web Novel",
+                startChapter = startChapter,
+                endChapter = endChapter.coerceAtLeast(startChapter),
+                cookies = sharedCookies,
+                userAgent = sharedUserAgent,
+                speedConfig = speed,
+                runInBackground = bg
+            )
+        }
+        launchScrapeBatch(tasks)
     }
 
     /**
      * Automatically downloads the full text of every selected chapter link (following TOC or
      * "Start Reading" / Next Chapter links if starting on an intro page), compiles all full
-     * chapters into one offline .epub file, saves it into the Library, and invokes [onComplete].
+     * chapters into one offline .epub file named "<Title> (Ch. First–Last)", saves it to
+     * Downloads/Lumina + the Library, and invokes [onComplete].
      */
     fun autoScrapeFromBrowser(
         sourceUrl: String,
@@ -745,106 +1047,21 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
         onComplete: (Long) -> Unit = {},
     ) {
         if (sourceUrl.isBlank()) return
-        activeScraperJob?.cancel()
-        activeScraperJob = viewModelScope.launch {
-            _isScraperBusy.value = true
-            val countEstimate = chapterLinks.size.coerceAtLeast(1)
-            val finalTitle = title.trim().ifBlank { "Web Novel" }
-            val finalAuthor = author.trim().ifBlank { "Web Novel" }
-            _scraperProgressText.value = "Starting download ($countEstimate chapters)…"
-
-            val jobId = repository.upsertScraperJob(
-                ScraperJobEntity(
-                    title = finalTitle,
-                    author = finalAuthor,
-                    sourceUrl = sourceUrl.trim(),
-                    startChapter = 1,
-                    endChapter = countEstimate,
-                    status = "RUNNING",
-                    cookiesHeader = sharedCookies,
-                    userAgent = sharedUserAgent,
-                    wifiOnly = false
-                )
-            )
-
-            val res = WebNovelScraper.scrapeDetectedChapters(
-                sourceUrl = sourceUrl.trim(),
-                chapterLinks = chapterLinks,
-                tocUrl = tocUrl,
-                firstChapterUrl = firstChapterUrl,
-                maxFallbackChapters = maxFallbackChapters,
-                cookies = sharedCookies,
-                userAgent = sharedUserAgent
-            ) { done, total, currentTitle ->
-                _scraperProgressText.value = "[$done/$total] $currentTitle"
-            }
-
-            res.onSuccess { chapters ->
-                val cleanChapters = chapters.filter { it.content.isNotBlank() }
-                if (cleanChapters.isEmpty()) {
-                    _scraperProgressText.value = ""
-                    _isScraperBusy.value = false
-                    showToast("No readable chapter text found on those links")
-                    return@onSuccess
-                }
-                _scraperProgressText.value = "Compiling ${cleanChapters.size} chapters into EPUB…"
-                val cover = EpubEngine.generateMinimalistCover(getApplication(), finalTitle, finalAuthor)
-                val book = BookEntity(
-                    title = finalTitle,
-                    author = finalAuthor,
-                    tags = "Web Novel, EPUB",
-                    collectionName = "Web Novels",
-                    sourceUrl = sourceUrl.trim(),
-                    lastDownloadedChapter = cleanChapters.size,
-                    totalChapters = cleanChapters.size,
-                    wordCount = cleanChapters.sumOf { it.wordCount },
-                    coverPath = cover,
-                    contentHash = EpubEngine.computeSha256(finalTitle + "|" + cleanChapters.firstOrNull()?.content.orEmpty())
-                )
-                val epubRes = EpubEngine.writeEpubFile(getApplication(), book, cleanChapters)
-                val epubPath = epubRes.getOrNull()?.absolutePath.orEmpty()
-                val (bookId, _) = repository.saveBookWithChapters(
-                    book.copy(filePath = epubPath),
-                    cleanChapters,
-                    skipIfDuplicateHash = false
-                )
-                repository.updateScraperJob(
-                    ScraperJobEntity(
-                        id = jobId,
-                        title = finalTitle,
-                        author = finalAuthor,
-                        sourceUrl = sourceUrl.trim(),
-                        startChapter = 1,
-                        endChapter = cleanChapters.size,
-                        lastCompletedChapter = cleanChapters.size,
-                        totalDetected = cleanChapters.size,
-                        status = "COMPLETED",
-                        targetBookId = bookId,
-                        updatedAt = System.currentTimeMillis()
-                    )
-                )
-                _scraperProgressText.value = ""
-                _isScraperBusy.value = false
-                showToast("Compiled \"${finalTitle}\" (${cleanChapters.size} full chapters) to EPUB!")
-                onComplete(bookId)
-            }.onFailure { err ->
-                repository.updateScraperJob(
-                    ScraperJobEntity(
-                        id = jobId,
-                        title = finalTitle,
-                        sourceUrl = sourceUrl.trim(),
-                        startChapter = 1,
-                        endChapter = countEstimate,
-                        status = "FAILED",
-                        lastError = err.localizedMessage.orEmpty(),
-                        updatedAt = System.currentTimeMillis()
-                    )
-                )
-                _scraperProgressText.value = ""
-                _isScraperBusy.value = false
-                showToast("Scrape failed: ${err.localizedMessage}")
-            }
-        }
+        val task = PendingScrapeTask(
+            mode = PendingScrapeTask.Mode.AUTO_BROWSER,
+            sourceUrl = sourceUrl.trim(),
+            title = title.trim().ifBlank { "Web Novel" },
+            author = author.trim().ifBlank { "Web Novel" },
+            chapterLinks = chapterLinks,
+            tocUrl = tocUrl,
+            firstChapterUrl = firstChapterUrl,
+            maxFallbackChapters = maxFallbackChapters,
+            cookies = sharedCookies,
+            userAgent = sharedUserAgent,
+            speedConfig = currentSpeedConfig(),
+            runInBackground = settings.value.scrapeInBackground
+        )
+        launchScrapeBatch(listOf(task), onSingleBookSaved = onComplete)
     }
 
     fun markOnboardingSeen() {
