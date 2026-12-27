@@ -224,6 +224,7 @@ private fun LuminaApp(
     val lifecycleOwner = LocalLifecycleOwner.current
     var showGuideDialog by remember { mutableStateOf(false) }
     var showStoragePermissionDialog by remember { mutableStateOf(false) }
+    var showAddMoreFoldersDialog by remember { mutableStateOf(false) }
     var checkedFirstRun by remember { mutableStateOf(false) }
     var waitingForAllFilesGrant by remember { mutableStateOf(false) }
 
@@ -246,7 +247,7 @@ private fun LuminaApp(
                 )
             }
             viewModel.addScanFolderUri(uri)
-            viewModel.startDeviceStorageScan()
+            showAddMoreFoldersDialog = true
         }
     }
 
@@ -480,6 +481,36 @@ private fun LuminaApp(
                     }) { Text("Pick Folders") }
                     TextButton(onClick = { showStoragePermissionDialog = false }) { Text("Not Now") }
                 }
+            }
+        )
+    }
+
+    // Multi-folder chaining dialog after picking a folder at startup
+    if (showAddMoreFoldersDialog) {
+        val count = settings.libraryScanFolders.lines().count { it.isNotBlank() }
+        AlertDialog(
+            onDismissRequest = {
+                showAddMoreFoldersDialog = false
+                viewModel.startDeviceStorageScan()
+            },
+            title = { Text("$count Folder${if (count == 1) "" else "s"} Selected") },
+            text = {
+                Text(
+                    "Want to add another book folder to import from, or start indexing now? You can always add or remove folders later in Library → Folders.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showAddMoreFoldersDialog = false
+                    viewModel.startDeviceStorageScan()
+                }) { Text("Scan Now") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showAddMoreFoldersDialog = false
+                    startupFolderPicker.launch(null)
+                }) { Text("Add Another") }
             }
         )
     }

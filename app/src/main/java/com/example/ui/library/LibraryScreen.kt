@@ -385,28 +385,6 @@ fun LibraryScreen(
             }
         }
 
-        // Live Storage Scan or AO3 Auto-Tagging Banner
-        AnimatedVisibility(visible = isScanningStorage || autoTagStatus.isNotBlank()) {
-            Surface(
-                color = MaterialTheme.colorScheme.secondaryContainer,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 4.dp)
-            ) {
-                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(3.dp).clip(CircleShape))
-                    Text(
-                        text = if (isScanningStorage) storageScanProgress.ifBlank { "Scanning device storage for EPUB & PDF files…" } else autoTagStatus,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-        }
-
         // Smart Clipboard Import Subtle Prompt
         AnimatedVisibility(visible = clipboardUrl != null) {
             clipboardUrl?.let { url ->
@@ -578,68 +556,110 @@ fun LibraryScreen(
             }
         }
 
-        // Main Scrollable Shelf
-        LazyVerticalGrid(
-            columns = GridCells.Adaptive(minSize = 152.dp),
-            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-            modifier = Modifier.fillMaxSize()
-        ) {
-            // Editorial Continue Reading Hero Card
-            if (continueBook != null && searchQuery.isBlank() && selectedCollection == "All") {
-                item(span = { GridItemSpan(maxLineSpan) }, key = "hero_continue") {
-                    ContinueReadingHeroCard(
-                        book = continueBook,
-                        onOpen = { onOpenBook(continueBook.id) }
-                    )
-                }
-            }
-
-            if (filteredBooks.isEmpty()) {
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 48.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(Icons.Rounded.Book, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(44.dp))
-                        Text("No books here yet", style = MaterialTheme.typography.titleMedium)
-                        Text("Import an EPUB, TXT, MD, or HTML file—or scrape a web novel in Browser or Studio.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        // Main Scrollable Shelf + non-shifting floating import/scan/tagging indicator
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 152.dp),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                // Editorial Continue Reading Hero Card
+                if (continueBook != null && searchQuery.isBlank() && selectedCollection == "All") {
+                    item(span = { GridItemSpan(maxLineSpan) }, key = "hero_continue") {
+                        ContinueReadingHeroCard(
+                            book = continueBook,
+                            onOpen = { onOpenBook(continueBook.id) }
+                        )
                     }
                 }
-            } else {
-                items(filteredBooks, key = { it.id }) { book ->
-                    BookGridCard(
-                        book = book,
-                        onClick = { onOpenBook(book.id) },
-                        onMore = { bookForOptions = book }
-                    )
+
+                if (filteredBooks.isEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 48.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Rounded.Book, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(44.dp))
+                            Text("No books here yet", style = MaterialTheme.typography.titleMedium)
+                            Text("Import an EPUB, PDF, TXT, MD, or HTML file—or scrape a web novel in Browser or Studio.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                } else {
+                    items(filteredBooks, key = { it.id }) { book ->
+                        BookGridCard(
+                            book = book,
+                            onClick = { onOpenBook(book.id) },
+                            onMore = { bookForOptions = book }
+                        )
+                    }
+                }
+
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Spacer(Modifier.height(68.dp))
                 }
             }
 
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                Spacer(Modifier.height(16.dp))
+            // Floating overlay pill so header, search bar, collections, sort & tags NEVER jump!
+            androidx.compose.animation.AnimatedVisibility(
+                visible = isScanningStorage || autoTagStatus.isNotBlank(),
+                enter = androidx.compose.animation.fadeIn(),
+                exit = androidx.compose.animation.fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 20.dp, vertical = 10.dp)
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = RoundedCornerShape(16.dp),
+                    shadowElevation = 6.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(3.dp)
+                                .clip(CircleShape)
+                        )
+                        Text(
+                            text = if (isScanningStorage) {
+                                storageScanProgress.ifBlank { "Scanning folders for EPUB & PDF files…" }
+                            } else {
+                                autoTagStatus
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
             }
         }
     }
 
-    // Fast Scan Folders Manager Dialog
+    // Fast Scan Folders Manager Dialog (supports adding as many folders as desired)
     if (showFoldersDialog) {
         AlertDialog(
             onDismissRequest = { showFoldersDialog = false },
-            title = { Text("Book Scan Folders") },
+            title = { Text("Book Scan Folders (${scanFolders.size})") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "Add one or more folders containing your EPUB or PDF files so Lumina can import and tag them much faster without scanning your whole phone.",
+                        "Add as many folders as you want. Lumina indexes EPUB and PDF references from every selected folder instantly without copying files.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     if (scanFolders.isEmpty()) {
-                        Text("No custom folders added yet.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                        Text("No folders selected yet. Tap Add Folder to pick your first one.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                     } else {
                         scanFolders.forEach { uriStr ->
                             val friendly = remember(uriStr) {
@@ -664,11 +684,11 @@ fun LibraryScreen(
                         ) {
                             Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Add Folder")
+                            Text(if (scanFolders.isEmpty()) "Add Folder" else "Add Another")
                         }
                         if (scanFolders.isNotEmpty()) {
                             TextButton(onClick = { viewModel.clearScanFolders() }) {
-                                Text("Clear")
+                                Text("Clear All")
                             }
                         }
                     }
@@ -679,7 +699,7 @@ fun LibraryScreen(
                     viewModel.startDeviceStorageScan(forceFullDevice = scanFolders.isEmpty())
                     showFoldersDialog = false
                 }) {
-                    Text(if (scanFolders.isNotEmpty()) "Scan Folders" else "Full Scan")
+                    Text(if (scanFolders.size > 1) "Scan All (${scanFolders.size})" else if (scanFolders.size == 1) "Scan Folder" else "Full Scan")
                 }
             },
             dismissButton = {

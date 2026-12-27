@@ -555,6 +555,89 @@ private fun WebScraperTab(
         }
     }
 
+    // Verified EPUB Check & Live Scraped Content Preview Card
+    val scrapedPreview by viewModel.scrapedContentPreview.collectAsStateWithLifecycle()
+    scrapedPreview?.let { sp ->
+        var expandedChapterIdx by remember(sp.bookId) { mutableIntStateOf(0) }
+        StudioCard(title = if (sp.validation.isValid) "EPUB Verified & Content Preview" else "EPUB Check Warning & Preview") {
+            Surface(
+                color = if (sp.validation.isValid) {
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                } else {
+                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f)
+                },
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        sp.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        sp.validation.summary(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (sp.validation.isValid) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        }
+                    )
+                }
+            }
+            if (sp.chapters.isNotEmpty()) {
+                sp.chapters.forEach { ch ->
+                    val isOpen = expandedChapterIdx == ch.chapterIndex
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { expandedChapterIdx = if (isOpen) -1 else ch.chapterIndex }
+                            .padding(vertical = 4.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                ch.title,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                "${ch.wordCount} w",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        if (isOpen && ch.excerpt.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                ch.excerpt,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 6,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = { viewModel.dismissScrapedPreview() },
+                    shape = RoundedCornerShape(12.dp)
+                ) { Text("Dismiss") }
+                Button(
+                    onClick = { onOpenBook(sp.bookId) },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f).testTag("studio_preview_open_reader_button")
+                ) { Text("Open in Reader") }
+            }
+        }
+    }
+
     // Dedicated shelf showing ALL Scraped Books
     val scrapedBooks = remember(books) {
         books.filter { it.sourceUrl.isNotBlank() || it.collectionName.equals("Web Novels", true) }

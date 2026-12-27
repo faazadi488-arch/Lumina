@@ -368,6 +368,17 @@ class ScrapeForegroundService : Service() {
                         )
                         val epubRes = EpubEngine.writeEpubFile(context, book, chapters)
                         val epubFile = epubRes.getOrNull()
+                        val validation = EpubValidator.validate(epubFile)
+                        if (!validation.isValid) {
+                            ScrapeJobCoordinator.reportError(
+                                AppErrorReport(
+                                    title = "EPUB Verification Warning",
+                                    reason = "The scraped EPUB for \"$namedTitle\" did not pass all integrity checks.",
+                                    suggestion = "You can still preview the scraped chapters below or retry scraping from a different source/selector.",
+                                    details = validation.issues.joinToString("\n")
+                                )
+                            )
+                        }
                         val deviceSave = EpubDeviceStorage.saveNovelAndChapters(
                             context = context,
                             epubFile = epubFile,
@@ -375,9 +386,29 @@ class ScrapeForegroundService : Service() {
                             chapters = chapters
                         )
                         val (bookId, _) = repository.saveBookWithChapters(
-                            book.copy(filePath = epubFile?.absolutePath.orEmpty()),
+                            book.copy(
+                                filePath = epubFile?.absolutePath.orEmpty(),
+                                fileSizeBytes = epubFile?.length() ?: 0L
+                            ),
                             chapters,
                             skipIfDuplicateHash = false
+                        )
+                        ScrapeJobCoordinator.setLatestPreview(
+                            ScrapedContentPreview(
+                                bookId = bookId,
+                                title = namedTitle,
+                                author = finalAuthor,
+                                sourceUrl = task.sourceUrl.trim(),
+                                validation = validation,
+                                chapters = chapters.take(12).map { ch ->
+                                    ScrapedChapterPreview(
+                                        chapterIndex = ch.chapterIndex,
+                                        title = ch.title,
+                                        wordCount = ch.wordCount,
+                                        excerpt = ch.content.trim().take(500)
+                                    )
+                                }
+                            )
                         )
                         repository.updateScraperJob(
                             ScraperJobEntity(
@@ -390,7 +421,7 @@ class ScrapeForegroundService : Service() {
                                 endChapter = task.endChapter,
                                 lastCompletedChapter = chapters.size,
                                 totalDetected = estCount,
-                                status = if (wasStopped) "PARTIAL" else "COMPLETED",
+                                status = if (wasStopped) "PARTIAL" else if (validation.isValid) "COMPLETED" else "WARNING",
                                 targetBookId = bookId,
                                 updatedAt = System.currentTimeMillis()
                             )

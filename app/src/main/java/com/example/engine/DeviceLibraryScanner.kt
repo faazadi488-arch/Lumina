@@ -307,8 +307,9 @@ object DeviceLibraryScanner {
     }
 
     /**
-     * Blazing-fast scan scoped strictly to user-selected SAF folders (no All Files Access required).
-     * Extracts embedded tags, detected fandoms, file size, and word count for every EPUB & PDF.
+     * Ultra-fast zero-copy scan scoped to user-selected SAF folders.
+     * Indexes only file references (title, size, original URI) so importing takes milliseconds.
+     * Chapters load lazily when opened, and tags are analyzed silently in the background later.
      */
     suspend fun scanCustomFolders(
         context: Context,
@@ -322,13 +323,12 @@ object DeviceLibraryScanner {
         val existingByHash = existingBooks.filter { it.contentHash.isNotBlank() }.associateBy { it.contentHash }
         val existingByPath = existingBooks.filter { it.filePath.isNotBlank() }.associateBy { it.filePath }
         var added = 0
-        var updated = 0
 
         data class FoundDoc(val uri: Uri, val name: String, val size: Long, val lastMod: Long)
         val foundDocs = mutableListOf<FoundDoc>()
 
         fun walkTree(treeUri: Uri, parentDocId: String, depth: Int) {
-            if (depth > 6 || foundDocs.size >= 600) return
+            if (depth > 6 || foundDocs.size >= 1000) return
             val childrenUri = runCatching {
                 DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
             }.getOrNull() ?: return
@@ -361,7 +361,7 @@ object DeviceLibraryScanner {
             }
         }
 
-        onProgress("Scanning ${folderUriStrings.size} selected folder(s)…")
+        onProgress("Finding books in ${folderUriStrings.size} folder(s)…")
         folderUriStrings.forEach { raw ->
             val treeUri = runCatching { Uri.parse(raw) }.getOrNull() ?: return@forEach
             val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: return@forEach
@@ -369,103 +369,47 @@ object DeviceLibraryScanner {
         }
 
         foundDocs.forEachIndexed { idx, doc ->
-            onProgress("Folder scan ${idx + 1}/${foundDocs.size}: ${doc.name.substringBeforeLast('.').take(26)}")
             val uriStr = doc.uri.toString()
             if (existingByPath.containsKey(uriStr)) return@forEachIndexed
             val quickHash = EpubEngine.computeSha256("${doc.name}|${doc.size}")
             if (existingByHash.containsKey(quickHash)) return@forEachIndexed
-            val lower = doc.name.lowercase()
-            if (lower.endsWith(".epub")) {
-                val tmp = File(context.cacheDir, "scan_${System.currentTimeMillis()}_$idx.epub")
-                try {
-                    resolver.openInputStream(doc.uri)?.use { inp ->
-                        tmp.outputStream().use { out -> inp.copyTo(out) }
-                    }
-                    if (!tmp.exists() || tmp.length() < 512L) return@forEachIndexed
-                    val analysis = analyzeEpubFile(tmp)
-                    val parsedRes = runCatching {
-                        tmp.inputStream().use { inp -> EpubEngine.parseEpubStream(context, inp, doc.name) }
-                    }.getOrNull()
-                    val baseTitle = analysis?.title?.takeIf { it.isNotBlank() }
-                        ?: parsedRes?.book?.title
-                        ?: doc.name.substringBeforeLast('.').replace('_', ' ')
-                    val baseAuthor = analysis?.author?.takeIf { it.isNotBlank() && it != "Unknown Author" }
-                        ?: parsedRes?.book?.author
-                        ?: "Unknown Author"
-                    val mergedTags = buildTagString("", analysis?.insideTags.orEmpty(), analysis?.fandomTags.orEmpty(), "EPUB")
-                    val chapters = parsedRes?.chapters.orEmpty().ifEmpty {
-                        listOf(ChapterEntity(bookId = 0L, chapterIndex = 0, title = baseTitle, content = analysis?.description.orEmpty(), wordCount = analysis?.wordCount ?: 0))
-                    }
-                    val finalWords = analysis?.wordCount?.takeIf { it > 0 } ?: chapters.sumOf { it.wordCount }
-                    val coverPath = parsedRes?.book?.coverPath?.takeIf { it.isNotBlank() }
-                        ?: EpubEngine.generateMinimalistCover(context, baseTitle, baseAuthor)
-                    val isScrapedFolder = uriStr.contains("Lumina", ignoreCase = true)
-                    repository.saveBookWithChapters(
-                        BookEntity(
-                            title = baseTitle,
-                            author = baseAuthor,
-                            description = analysis?.description.orEmpty(),
-                            tags = mergedTags,
-                            collectionName = if (isScrapedFolder) "Web Novels" else "Watched Folders",
-                            sourceUrl = if (isScrapedFolder) "local://scraped" else "",
-                            totalChapters = chapters.size,
-                            filePath = uriStr,
-                            coverPath = coverPath,
-                            wordCount = finalWords,
-                            fileSizeBytes = doc.size.takeIf { it > 0L } ?: tmp.length(),
-                            contentHash = quickHash,
-                            addedAt = doc.lastMod
-                        ),
-                        chapters,
-                        skipIfDuplicateHash = true
-                    )
-                    added++
-                } finally {
-                    tmp.delete()
-                }
-            } else if (lower.endsWith(".pdf")) {
-                val cleanTitle = doc.name.substringBeforeLast('.').replace('_', ' ').replace('-', ' ').trim()
-                val fandoms = detectFandoms(cleanTitle)
-                val pdfTags = (listOf("PDF") + fandoms).distinct().joinToString(", ")
-                val approxWords = ((doc.size / 1024L) * 45L).toInt().coerceIn(500, 1_500_000)
-                val cover = EpubEngine.generateMinimalistCover(context, cleanTitle, "PDF Document")
-                repository.saveBookWithChapters(
-                    BookEntity(
-                        title = cleanTitle,
-                        author = "PDF Document",
-                        description = "PDF indexed from selected folder (${formatFileSize(doc.size)})",
-                        tags = pdfTags,
-                        collectionName = "PDFs",
-                        totalChapters = 1,
-                        filePath = uriStr,
-                        coverPath = cover,
-                        wordCount = approxWords,
-                        fileSizeBytes = doc.size,
-                        contentHash = quickHash,
-                        addedAt = doc.lastMod
-                    ),
-                    listOf(
-                        ChapterEntity(
-                            bookId = 0L,
-                            chapterIndex = 0,
-                            title = "PDF Document",
-                            content = "File: ${doc.name}\n\nSize: ${formatFileSize(doc.size)}\n\nEstimated length: ${formatWordCount(approxWords)}",
-                            wordCount = approxWords
-                        )
-                    ),
-                    skipIfDuplicateHash = true
-                )
-                added++
+            if (idx % 10 == 0) {
+                onProgress("Indexing ${idx + 1}/${foundDocs.size}…")
             }
+            val lower = doc.name.lowercase()
+            val cleanTitle = doc.name.substringBeforeLast('.').replace('_', ' ').replace('-', ' ').trim()
+            val isEpub = lower.endsWith(".epub")
+            val isScrapedFolder = uriStr.contains("Lumina", ignoreCase = true)
+            val approxWords = if (!isEpub && doc.size > 0L) ((doc.size / 1024L) * 45L).toInt().coerceIn(500, 1_500_000) else 0
+            val (_, isDup) = repository.insertBookReference(
+                BookEntity(
+                    title = cleanTitle.ifBlank { doc.name },
+                    author = if (isEpub) "EPUB" else "PDF Document",
+                    tags = if (isEpub) "EPUB" else "PDF",
+                    collectionName = when {
+                        isScrapedFolder -> "Web Novels"
+                        isEpub -> "Watched Folders"
+                        else -> "PDFs"
+                    },
+                    sourceUrl = if (isScrapedFolder) "local://scraped" else "",
+                    totalChapters = 0, // Lazy-loaded on open — zero copying!
+                    filePath = uriStr,
+                    wordCount = approxWords,
+                    fileSizeBytes = doc.size,
+                    contentHash = quickHash,
+                    addedAt = doc.lastMod
+                ),
+                skipIfDuplicateHash = true
+            )
+            if (!isDup) added++
         }
-        added to updated
+        added to 0
     }
 
     /**
-     * Scans all device storage for .epub and .pdf files, imports any new files into Room,
-     * and checks every EPUB in the background to assign tags from:
-     *   1) Embedded tags inside the EPUB
-     *   2) Detected fandom(s)
+     * Ultra-fast zero-copy scan of device storage for .epub and .pdf files.
+     * Registers lightweight references instantly without copying files or parsing chapters upfront.
+     * Background tagging analyzes each file silently afterward.
      */
     suspend fun scanDeviceStorage(
         context: Context,
@@ -476,156 +420,211 @@ object DeviceLibraryScanner {
         if (!hasStoragePermission(context)) {
             return@withContext 0 to 0
         }
-        onProgress("Scanning storage for EPUB & PDF files…")
+        onProgress("Finding EPUB & PDF files…")
         val root = Environment.getExternalStorageDirectory()
         val files = collectDeviceBookFiles(root)
-        val existingByPath = existingBooks
-            .filter { it.filePath.isNotBlank() }
-            .associateBy { it.filePath }
-        val existingByHash = existingBooks
-            .filter { it.contentHash.isNotBlank() }
-            .associateBy { it.contentHash }
+        val existingByPath = existingBooks.filter { it.filePath.isNotBlank() }.associateBy { it.filePath }
+        val existingByHash = existingBooks.filter { it.contentHash.isNotBlank() }.associateBy { it.contentHash }
 
         var newlyAdded = 0
-        var updatedTags = 0
-
         files.forEachIndexed { idx, file ->
-            val ext = file.extension.lowercase()
+            val path = file.absolutePath
+            if (existingByPath.containsKey(path)) return@forEachIndexed
             val fileSize = file.length()
-            onProgress("Checking ${idx + 1}/${files.size}: ${file.nameWithoutExtension.take(28)}")
-
-            val existing = existingByPath[file.absolutePath]
-            if (existing != null) {
-                // Re-analyze existing EPUBs if missing tags, fandoms, fileSizeBytes, or wordCount
-                if (ext == "epub" && (existing.fileSizeBytes <= 0L || existing.wordCount <= 0 || existing.tags.isBlank() || existing.tags == "EPUB")) {
-                    val analysis = analyzeEpubFile(file)
-                    if (analysis != null) {
-                        val mergedTags = buildTagString(existing.tags, analysis.insideTags, analysis.fandomTags, "EPUB")
-                        repository.updateBook(
-                            existing.copy(
-                                tags = mergedTags,
-                                fileSizeBytes = fileSize,
-                                wordCount = if (analysis.wordCount > 0) analysis.wordCount else existing.wordCount,
-                                totalChapters = if (existing.totalChapters <= 0) analysis.chapterCount else existing.totalChapters
-                            )
-                        )
-                        updatedTags++
-                    }
-                } else if (existing.fileSizeBytes <= 0L) {
-                    repository.updateBook(existing.copy(fileSizeBytes = fileSize))
-                }
-                return@forEachIndexed
+            val quickHash = EpubEngine.computeSha256("${file.name}|$fileSize")
+            if (existingByHash.containsKey(quickHash)) return@forEachIndexed
+            if (idx % 15 == 0) {
+                onProgress("Indexing ${idx + 1}/${files.size}…")
             }
-
-            if (ext == "epub") {
-                val quickHash = EpubEngine.computeSha256("${file.name}|$fileSize")
-                if (existingByHash.containsKey(quickHash)) return@forEachIndexed
-
-                val analysis = analyzeEpubFile(file)
-                val parsedRes = runCatching {
-                    file.inputStream().use { inp -> EpubEngine.parseEpubStream(context, inp, file.name) }
-                }.getOrNull()
-
-                val baseTitle = analysis?.title?.takeIf { it.isNotBlank() }
-                    ?: parsedRes?.book?.title
-                    ?: file.nameWithoutExtension.replace('_', ' ')
-                val baseAuthor = analysis?.author?.takeIf { it.isNotBlank() && it != "Unknown Author" }
-                    ?: parsedRes?.book?.author
-                    ?: "Unknown Author"
-                val mergedTags = buildTagString(
-                    existing = "",
-                    insideTags = analysis?.insideTags.orEmpty(),
-                    fandomTags = analysis?.fandomTags.orEmpty(),
-                    formatTag = "EPUB"
-                )
-                val chapters = parsedRes?.chapters.orEmpty().ifEmpty {
-                    listOf(
-                        ChapterEntity(
-                            bookId = 0L,
-                            chapterIndex = 0,
-                            title = baseTitle,
-                            content = analysis?.description?.ifBlank { "Indexed from device storage: ${file.absolutePath}" }.orEmpty(),
-                            wordCount = analysis?.wordCount ?: 0
-                        )
-                    )
-                }
-                val finalWords = analysis?.wordCount?.takeIf { it > 0 } ?: chapters.sumOf { it.wordCount }
-                val coverPath = parsedRes?.book?.coverPath?.takeIf { it.isNotBlank() }
-                    ?: EpubEngine.generateMinimalistCover(context, baseTitle, baseAuthor)
-
-                val book = BookEntity(
-                    title = baseTitle,
-                    author = baseAuthor,
-                    description = analysis?.description.orEmpty(),
-                    tags = mergedTags,
-                    collectionName = if (file.absolutePath.contains("/Lumina/", ignoreCase = true)) "Web Novels" else "Device Storage",
-                    sourceUrl = if (file.absolutePath.contains("/Lumina/", ignoreCase = true)) "local://scraped" else "",
-                    totalChapters = chapters.size,
-                    filePath = file.absolutePath,
-                    coverPath = coverPath,
-                    wordCount = finalWords,
-                    fileSizeBytes = fileSize,
-                    contentHash = quickHash,
-                    addedAt = file.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
-                )
-                repository.saveBookWithChapters(book, chapters, skipIfDuplicateHash = true)
-                newlyAdded++
-            } else if (ext == "pdf") {
-                val quickHash = EpubEngine.computeSha256("${file.name}|$fileSize")
-                if (existingByHash.containsKey(quickHash)) return@forEachIndexed
-                val cleanTitle = file.nameWithoutExtension.replace('_', ' ').replace('-', ' ').trim()
-                val fandoms = detectFandoms(cleanTitle)
-                val pdfTags = (listOf("PDF") + fandoms).distinct().joinToString(", ")
-                val approxWords = ((fileSize / 1024L) * 45L).toInt().coerceIn(500, 1_500_000)
-                val cover = EpubEngine.generateMinimalistCover(context, cleanTitle, "PDF Document")
-                val book = BookEntity(
-                    title = cleanTitle,
-                    author = "PDF Document",
-                    description = "PDF stored at ${file.absolutePath} (${formatFileSize(fileSize)})",
-                    tags = pdfTags,
-                    collectionName = "PDFs",
-                    totalChapters = 1,
-                    filePath = file.absolutePath,
-                    coverPath = cover,
+            val isEpub = file.extension.equals("epub", ignoreCase = true)
+            val cleanTitle = file.nameWithoutExtension.replace('_', ' ').replace('-', ' ').trim()
+            val isScrapedDir = path.contains("/Lumina/", ignoreCase = true)
+            val approxWords = if (!isEpub) ((fileSize / 1024L) * 45L).toInt().coerceIn(500, 1_500_000) else 0
+            val (_, isDup) = repository.insertBookReference(
+                BookEntity(
+                    title = cleanTitle.ifBlank { file.name },
+                    author = if (isEpub) "EPUB" else "PDF Document",
+                    tags = if (isEpub) "EPUB" else "PDF",
+                    collectionName = when {
+                        isScrapedDir -> "Web Novels"
+                        isEpub -> "Device Storage"
+                        else -> "PDFs"
+                    },
+                    sourceUrl = if (isScrapedDir) "local://scraped" else "",
+                    totalChapters = 0, // Lazy-loaded on open — zero copying!
+                    filePath = path,
                     wordCount = approxWords,
                     fileSizeBytes = fileSize,
                     contentHash = quickHash,
                     addedAt = file.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
-                )
-                val infoChapter = listOf(
-                    ChapterEntity(
-                        bookId = 0L,
-                        chapterIndex = 0,
-                        title = "PDF Document",
-                        content = "File: ${file.name}\n\nSize: ${formatFileSize(fileSize)}\n\nLocation: ${file.absolutePath}\n\nEstimated length: ${formatWordCount(approxWords)}\n\nThis PDF is indexed from your device storage. Use your PDF viewer from Book Options to inspect formatted pages.",
-                        wordCount = approxWords
-                    )
-                )
-                repository.saveBookWithChapters(book, infoChapter, skipIfDuplicateHash = true)
-                newlyAdded++
+                ),
+                skipIfDuplicateHash = true
+            )
+            if (!isDup) newlyAdded++
+        }
+        newlyAdded to 0
+    }
+
+    /**
+     * Zero-copy background tagger: reads metadata & opening text directly from the original
+     * file path or SAF content:// URI (never copies the file to disk!), runs AO3-style tagging
+     * + fandom detection + embedded OPF tags, and updates the book row silently.
+     */
+    suspend fun analyzeAndTagBookInBackground(
+        context: Context,
+        book: BookEntity,
+        repository: LuminaRepository,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val path = book.filePath
+        if (path.isBlank()) {
+            val chs = repository.getChaptersForBook(book.id)
+            if (chs.isEmpty()) return@withContext false
+            val ao3 = Ao3AutoTagger.analyzeAndTag(book, chs)
+            val merged = ao3.allTags.joinToString(", ")
+            if (merged.isNotBlank() && merged != book.tags) {
+                repository.updateBook(book.copy(tags = merged))
+                return@withContext true
             }
+            return@withContext false
         }
 
-        // Also analyze any already-imported EPUBs in the Library that didn't come from the root scan
-        existingBooks
-            .filter { it.filePath.endsWith(".epub", ignoreCase = true) && (it.tags.isBlank() || it.tags == "EPUB" || it.fileSizeBytes <= 0L) }
-            .forEach { b ->
-                val f = File(b.filePath)
-                if (f.exists() && f.canRead()) {
-                    val analysis = analyzeEpubFile(f) ?: return@forEach
-                    val mergedTags = buildTagString(b.tags, analysis.insideTags, analysis.fandomTags, "EPUB")
-                    repository.updateBook(
-                        b.copy(
-                            tags = mergedTags,
-                            fileSizeBytes = f.length(),
-                            wordCount = if (analysis.wordCount > 0) analysis.wordCount else b.wordCount
-                        )
-                    )
-                    updatedTags++
-                }
+        val isPdf = book.collectionName.equals("PDFs", true) || path.endsWith(".pdf", true) || book.tags.equals("PDF", true)
+        if (isPdf) {
+            val fandoms = detectFandoms(book.title)
+            val nextTags = (listOf("PDF") + fandoms).distinct().joinToString(", ")
+            if (nextTags != book.tags) {
+                repository.updateBook(book.copy(tags = nextTags))
+                return@withContext true
             }
+            return@withContext false
+        }
 
-        newlyAdded to updatedTags
+        val rawAnalysis: EpubAnalysisResult? = runCatching {
+            if (path.startsWith("content://")) {
+                val uri = Uri.parse(path)
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    analyzeEpubStreamZeroCopy(stream, book.title)
+                }
+            } else {
+                val file = File(path)
+                if (file.exists()) analyzeEpubFile(file) else null
+            }
+        }.getOrNull()
+        val analysis = rawAnalysis ?: return@withContext false
+
+        val sampleChapter = listOf(
+            ChapterEntity(
+                bookId = book.id,
+                chapterIndex = 0,
+                title = analysis.title,
+                content = analysis.description,
+                wordCount = analysis.wordCount
+            )
+        )
+        val mergedInside = buildTagString(
+            existing = book.tags,
+            insideTags = analysis.insideTags,
+            fandomTags = analysis.fandomTags,
+            formatTag = "EPUB"
+        )
+        val candidateBook = book.copy(
+            title = if (book.title.isBlank() || book.title.contains("_")) analysis.title.ifBlank { book.title } else book.title,
+            author = if (book.author == "EPUB" || book.author == "Unknown Author" || book.author.isBlank()) analysis.author.ifBlank { book.author } else book.author,
+            description = book.description.ifBlank { analysis.description.take(600) },
+            tags = mergedInside,
+            wordCount = if (analysis.wordCount > 0) analysis.wordCount else book.wordCount,
+            totalChapters = if (book.totalChapters <= 0 && analysis.chapterCount > 0) analysis.chapterCount else book.totalChapters
+        )
+        val ao3Tags = Ao3AutoTagger.analyzeAndTag(candidateBook, sampleChapter).allTags
+        val finalTags = ao3Tags.joinToString(", ").ifBlank { mergedInside }
+        repository.updateBook(candidateBook.copy(tags = finalTags))
+        true
+    }
+
+    private fun analyzeEpubStreamZeroCopy(input: java.io.InputStream, fallbackTitle: String): EpubAnalysisResult {
+        var title = fallbackTitle
+        var author = "Unknown Author"
+        var description = ""
+        val insideTags = linkedSetOf<String>()
+        val fandomHints = StringBuilder()
+        val frontSample = StringBuilder()
+        var totalWords = 0
+        var chapterCount = 0
+
+        java.util.zip.ZipInputStream(java.io.BufferedInputStream(input, 32 * 1024)).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                val name = entry.name.lowercase()
+                if (!entry.isDirectory) {
+                    when {
+                        name.endsWith(".opf") -> {
+                            val opf = readBoundedString(zis, 128 * 1024)
+                            Regex("""<dc:title[^>]*>([\s\S]*?)</dc:title>""", RegexOption.IGNORE_CASE)
+                                .find(opf)?.groupValues?.get(1)?.let { cleanXmlText(it) }
+                                ?.takeIf { it.isNotBlank() }?.let { title = it }
+                            Regex("""<dc:creator[^>]*>([\s\S]*?)</dc:creator>""", RegexOption.IGNORE_CASE)
+                                .find(opf)?.groupValues?.get(1)?.let { cleanXmlText(it) }
+                                ?.takeIf { it.isNotBlank() }?.let { author = it }
+                            Regex("""<dc:description[^>]*>([\s\S]*?)</dc:description>""", RegexOption.IGNORE_CASE)
+                                .find(opf)?.groupValues?.get(1)?.let { cleanXmlText(it) }
+                                ?.let { description = it.take(600) }
+                            Regex("""<dc:subject[^>]*>([\s\S]*?)</dc:subject>""", RegexOption.IGNORE_CASE)
+                                .findAll(opf).forEach { m ->
+                                    cleanXmlText(m.groupValues[1]).split(Regex("""[,;|/]+""")).forEach { piece ->
+                                        val clean = piece.trim()
+                                        if (clean.length in 2..36 && !clean.equals("unknown", true)) {
+                                            insideTags.add(clean)
+                                            fandomHints.append(' ').append(clean)
+                                        }
+                                    }
+                                }
+                        }
+                        (name.endsWith(".xhtml") || name.endsWith(".html") || name.endsWith(".htm")) &&
+                            !name.contains("nav.xhtml") && !name.contains("toc.xhtml") -> {
+                            chapterCount++
+                            val html = readBoundedString(zis, 48 * 1024)
+                            val plain = html
+                                .replace(Regex("""<(script|style)[^>]*>[\s\S]*?</\1>""", RegexOption.IGNORE_CASE), " ")
+                                .replace(Regex("""<[^>]+>"""), " ")
+                                .replace(Regex("""\s+"""), " ")
+                                .trim()
+                            totalWords += plain.split(' ').count { it.isNotBlank() }
+                            if (chapterCount <= 3 && frontSample.length < 9000) {
+                                val slice = plain.take(3200)
+                                frontSample.append(' ').append(slice)
+                                extractInlineMetaTags(slice, insideTags, fandomHints)
+                            }
+                        }
+                    }
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+        val combinedForFandom = "$title $description $fandomHints ${frontSample.take(4500)}"
+        val detectedFandoms = detectFandoms(combinedForFandom)
+        return EpubAnalysisResult(
+            title = title,
+            author = author,
+            description = (description + "\n" + frontSample.take(1500)).trim(),
+            insideTags = insideTags.take(12),
+            fandomTags = detectedFandoms,
+            wordCount = totalWords,
+            chapterCount = chapterCount.coerceAtLeast(1)
+        )
+    }
+
+    private fun readBoundedString(input: java.io.InputStream, maxBytes: Int): String {
+        val out = java.io.ByteArrayOutputStream(minOf(maxBytes, 8192))
+        val buf = ByteArray(4096)
+        var total = 0
+        while (total < maxBytes) {
+            val read = input.read(buf, 0, minOf(buf.size, maxBytes - total))
+            if (read <= 0) break
+            out.write(buf, 0, read)
+            total += read
+        }
+        return out.toString(Charsets.UTF_8.name())
     }
 
     private fun buildTagString(

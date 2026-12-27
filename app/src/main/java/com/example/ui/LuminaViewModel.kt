@@ -112,6 +112,11 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
     val scraperProgressText: StateFlow<String> = _scraperProgressText.asStateFlow()
 
     val queuedScrapeNovels: StateFlow<List<PendingScrapeTask>> = ScrapeJobCoordinator.queuedNovels
+    val scrapedContentPreview: StateFlow<com.example.engine.ScrapedContentPreview?> = ScrapeJobCoordinator.latestPreview
+
+    fun dismissScrapedPreview() {
+        ScrapeJobCoordinator.setLatestPreview(null)
+    }
 
     private val _pendingBrowserUrl = MutableStateFlow<String?>(null)
     val pendingBrowserUrl: StateFlow<String?> = _pendingBrowserUrl.asStateFlow()
@@ -135,7 +140,6 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
     val unlockedHiddenShelf: StateFlow<Boolean> = _unlockedHiddenShelf.asStateFlow()
 
     val ttsEngine: GlowingTtsEngine = GlowingTtsEngine(application, viewModelScope) {
-        // Seamless auto-advance to next chapter when TTS finishes the chapter it is currently reading
         val rs = _readerState.value
         val nextIdx = ttsEngine.state.value.chapterIndex + 1
         if (settings.value.ttsAutoNextChapter && nextIdx < rs.chapters.size) {
@@ -148,6 +152,29 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
     }
     val ttsState: StateFlow<TtsUiState> = ttsEngine.state
     private val ambientPlayer = AmbientSoundPlayer(viewModelScope)
+
+    private var backgroundTagJob: Job? = null
+
+    private fun scheduleBackgroundTagging(delayMs: Long = 2000L) {
+        if (backgroundTagJob?.isActive == true) return
+        backgroundTagJob = viewModelScope.launch {
+            delay(delayMs)
+            val all = repository.getAllBooksOnce()
+            val pending = all.filter { b ->
+                b.tags.isBlank() || b.tags.equals("EPUB", true) || b.tags.equals("PDF", true) ||
+                    (b.filePath.isNotBlank() && b.wordCount <= 0 && !b.collectionName.equals("PDFs", true))
+            }
+            if (pending.isEmpty()) return@launch
+            pending.forEachIndexed { idx, book ->
+                repository.setAutoTagStatus("Tagging in background (${idx + 1}/${pending.size})…")
+                runCatching {
+                    DeviceLibraryScanner.analyzeAndTagBookInBackground(getApplication(), book, repository)
+                }
+                delay(350L) // Yield so reading & scrolling stay silky smooth
+            }
+            repository.setAutoTagStatus("")
+        }
+    }
 
     private var statsTickJob: Job? = null
     private var readerBookJob: Job? = null
@@ -308,10 +335,12 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
                         onProgress = { msg -> _storageScanProgress.value = msg }
                     )
                 }
-                if (added > 0 || updated > 0) {
-                    showToast("Found $added new book(s) · tagged/updated $updated EPUB(s)")
+                if (added > 0) {
+                    showToast("Added $added book(s) instantly · tagging silently in background")
+                    scheduleBackgroundTagging(delayMs = 2000L)
                 } else {
                     showToast("Storage scan complete — library is up to date")
+                    scheduleBackgroundTagging(delayMs = 1500L)
                 }
             } catch (e: Exception) {
                 showError(
@@ -366,8 +395,19 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         }
+        var lazyLoadAttempted = false
         readerChaptersJob = viewModelScope.launch {
             repository.observeChapters(bookId).collect { chapters ->
+                if (chapters.isEmpty() && !lazyLoadAttempted) {
+                    val bookNow = repository.getBookById(bookId)
+                    if (bookNow != null && bookNow.filePath.isNotBlank()) {
+                        lazyLoadAttempted = true
+                        viewModelScope.launch {
+                            lazyLoadChaptersFromSource(bookNow)
+                        }
+                    }
+                    return@collect
+                }
                 val currentIdx = (_readerState.value.book?.lastChapterIndex ?: 0)
                     .coerceIn(0, (chapters.size - 1).coerceAtLeast(0))
                 val initialIdx = if (_readerState.value.chapters.isEmpty()) currentIdx else _readerState.value.currentChapterIndex
@@ -720,33 +760,106 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
 
     // --- Import / Convert / Merge / Split ---
 
+    private suspend fun lazyLoadChaptersFromSource(book: BookEntity) {
+        val ctx = getApplication<Application>()
+        val path = book.filePath
+        val isPdf = book.collectionName.equals("PDFs", true) || path.endsWith(".pdf", true)
+        if (isPdf) {
+            val info = listOf(
+                ChapterEntity(
+                    bookId = book.id,
+                    chapterIndex = 0,
+                    title = book.title,
+                    content = "PDF Document: ${book.title}\n\nSize: ${DeviceLibraryScanner.formatFileSize(book.fileSizeBytes)}\n\nLocation: $path\n\nEstimated length: ${DeviceLibraryScanner.formatWordCount(book.wordCount)}",
+                    wordCount = book.wordCount
+                )
+            )
+            repository.replaceChaptersForBook(book.id, info, book.wordCount)
+            return
+        }
+        showToast("Loading \"${book.title}\"…")
+        val uri = if (path.startsWith("content://")) Uri.parse(path) else Uri.fromFile(File(path))
+        val parsed = EpubEngine.importFromUri(ctx, uri, book.title + ".epub")
+        parsed.onSuccess { res ->
+            val chapters = res.chapters.ifEmpty {
+                listOf(ChapterEntity(bookId = book.id, chapterIndex = 0, title = book.title, content = "No readable chapters found inside this EPUB.", wordCount = 0))
+            }
+            repository.replaceChaptersForBook(book.id, chapters)
+            // Update real title/author/cover if we only had a placeholder filename
+            val updatedBook = repository.getBookById(book.id) ?: return@onSuccess
+            repository.updateBook(
+                updatedBook.copy(
+                    title = if (updatedBook.title.contains("_") && res.book.title.isNotBlank()) res.book.title else updatedBook.title,
+                    author = if (updatedBook.author == "EPUB" || updatedBook.author == "Unknown Author") res.book.author.ifBlank { updatedBook.author } else updatedBook.author,
+                    coverPath = updatedBook.coverPath.ifBlank { res.book.coverPath },
+                    description = updatedBook.description.ifBlank { res.book.description }
+                )
+            )
+        }.onFailure { err ->
+            showError(
+                AppErrorReport(
+                    title = "Couldn't Open Book",
+                    reason = "Lumina couldn't read \"${book.title}\" from its original location.",
+                    suggestion = "Make sure the file hasn't been moved or deleted, and that folder access permission is still granted.",
+                    details = "$path\n${err.localizedMessage.orEmpty()}"
+                )
+            )
+        }
+    }
+
+    /**
+     * Zero-copy fast import: registers direct references to the original URIs without copying
+     * files or parsing chapters upfront. Books open immediately on tap (lazy load), and AO3-style
+     * tags run quietly in the background later.
+     */
     fun importFiles(uris: List<Uri>, getFileName: (Uri) -> String, customTitle: String = "", customAuthor: String = "") {
         if (uris.isEmpty()) return
         viewModelScope.launch {
+            val ctx = getApplication<Application>()
             var imported = 0
             var duplicates = 0
-            var repaired = 0
             uris.forEach { uri ->
-                val name = getFileName(uri)
-                val res = EpubEngine.importFromUri(getApplication(), uri, name)
-                res.onSuccess { parsed ->
-                    val book = parsed.book.copy(
-                        title = customTitle.takeIf { it.isNotBlank() && uris.size == 1 } ?: parsed.book.title,
-                        author = customAuthor.takeIf { it.isNotBlank() && uris.size == 1 } ?: parsed.book.author,
+                runCatching {
+                    ctx.contentResolver.takePersistableUriPermission(
+                        uri,
+                        android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
                     )
-                    val (_, isDup) = repository.saveBookWithChapters(book, parsed.chapters)
-                    if (isDup) duplicates++ else imported++
-                    repaired += parsed.repairedIssues
-                }.onFailure { err ->
-                    showToast("Import failed: ${err.localizedMessage}")
                 }
+                val name = getFileName(uri)
+                val size = runCatching {
+                    ctx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)?.use { c ->
+                        if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else 0L
+                    } ?: 0L
+                }.getOrDefault(0L)
+                val lower = name.lowercase()
+                val isPdf = lower.endsWith(".pdf")
+                val cleanTitle = customTitle.takeIf { it.isNotBlank() && uris.size == 1 }
+                    ?: name.substringBeforeLast('.').replace('_', ' ').replace('-', ' ').trim().ifBlank { name }
+                val author = customAuthor.takeIf { it.isNotBlank() && uris.size == 1 }
+                    ?: if (isPdf) "PDF Document" else "EPUB"
+                val hash = EpubEngine.computeSha256("$name|$size")
+                val (_, isDup) = repository.insertBookReference(
+                    BookEntity(
+                        title = cleanTitle,
+                        author = author,
+                        tags = if (isPdf) "PDF" else "EPUB",
+                        collectionName = if (isPdf) "PDFs" else "Imported",
+                        totalChapters = 0,
+                        filePath = uri.toString(),
+                        fileSizeBytes = size,
+                        contentHash = hash
+                    ),
+                    skipIfDuplicateHash = true
+                )
+                if (isDup) duplicates++ else imported++
             }
             val msg = buildString {
-                append("Imported $imported book${if (imported == 1) "" else "s"}")
+                append("Added $imported book${if (imported == 1) "" else "s"} instantly")
                 if (duplicates > 0) append(" · $duplicates duplicate${if (duplicates == 1) "" else "s"} skipped")
-                if (repaired > 0) append(" · $repaired HTML issues repaired")
+                if (imported > 0) append(" · tagging in background")
             }
             showToast(msg)
+            if (imported > 0) scheduleBackgroundTagging(delayMs = 2000L)
         }
     }
 

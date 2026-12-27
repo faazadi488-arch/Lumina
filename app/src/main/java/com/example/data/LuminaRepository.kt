@@ -42,12 +42,18 @@ class LuminaRepository(
     private val _autoTagStatus = MutableStateFlow("")
     val autoTagStatus: StateFlow<String> = _autoTagStatus.asStateFlow()
 
+    fun setAutoTagStatus(status: String) {
+        _autoTagStatus.value = status
+    }
+
     fun observeBook(bookId: Long): Flow<BookEntity?> = dao.observeBook(bookId)
     fun observeChapters(bookId: Long): Flow<List<ChapterEntity>> = dao.observeChapters(bookId)
     fun observeHighlights(bookId: Long): Flow<List<HighlightEntity>> = dao.observeHighlights(bookId)
     fun observeGlossary(bookId: Long): Flow<List<GlossaryEntryEntity>> = dao.observeGlossary(bookId)
 
     suspend fun ensureSeeded() = SampleSeedData.seedIfNeeded(dao)
+
+    suspend fun getAllBooksOnce(): List<BookEntity> = dao.getAllBooksOnce()
 
     suspend fun getBookById(bookId: Long): BookEntity? = dao.getBookById(bookId)
     suspend fun getChaptersForBook(bookId: Long): List<ChapterEntity> = dao.getChaptersForBook(bookId)
@@ -61,6 +67,23 @@ class LuminaRepository(
         return chapters.mapNotNull { ch -> booksMap[ch.bookId]?.let { it to ch } }
     }
 
+    /**
+     * Ultra-fast zero-copy insert for referenced books on device storage or SAF folders.
+     * Stores only metadata + original file path/URI so importing hundreds of books is instant.
+     * Chapters load lazily on open, and tags are analyzed silently in the background later.
+     */
+    suspend fun insertBookReference(
+        book: BookEntity,
+        skipIfDuplicateHash: Boolean = true,
+    ): Pair<Long, Boolean> {
+        if (skipIfDuplicateHash && book.contentHash.isNotBlank()) {
+            val existing = dao.findBookByHash(book.contentHash)
+            if (existing != null) return existing.id to true
+        }
+        val bookId = dao.insertBook(book)
+        return bookId to false
+    }
+
     suspend fun saveBookWithChapters(
         book: BookEntity,
         chapters: List<ChapterEntity>,
@@ -72,21 +95,30 @@ class LuminaRepository(
                 return existing.id to true // Duplicate detected!
             }
         }
-        // Automatically inspect every newly added book's text and assign AO3-style tags
-        _autoTagStatus.value = "Auto-tagging \"${book.title}\"…"
-        val computedTags = runCatching {
-            Ao3AutoTagger.analyzeAndTag(book, chapters).allTags.joinToString(", ")
-        }.getOrDefault(book.tags)
         val bookId = dao.insertBook(
             book.copy(
-                tags = computedTags.ifBlank { book.tags },
                 totalChapters = chapters.size,
                 wordCount = chapters.sumOf { it.wordCount }.takeIf { it > 0 } ?: book.wordCount
             )
         )
         dao.insertChapters(chapters.mapIndexed { idx, ch -> ch.copy(bookId = bookId, chapterIndex = idx) })
-        _autoTagStatus.value = ""
         return bookId to false
+    }
+
+    suspend fun replaceChaptersForBook(
+        bookId: Long,
+        chapters: List<ChapterEntity>,
+        wordCount: Int = chapters.sumOf { it.wordCount },
+    ) {
+        dao.deleteChaptersForBook(bookId)
+        dao.insertChapters(chapters.mapIndexed { idx, ch -> ch.copy(bookId = bookId, chapterIndex = idx) })
+        val book = dao.getBookById(bookId) ?: return
+        dao.updateBook(
+            book.copy(
+                totalChapters = chapters.size,
+                wordCount = wordCount.takeIf { it > 0 } ?: book.wordCount
+            )
+        )
     }
 
     suspend fun appendChaptersToBook(bookId: Long, newChapters: List<ChapterEntity>) {

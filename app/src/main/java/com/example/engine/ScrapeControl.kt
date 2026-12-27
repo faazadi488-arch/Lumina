@@ -141,6 +141,13 @@ object ScrapeJobCoordinator {
     private val _lastErrorReport = MutableStateFlow<AppErrorReport?>(null)
     val lastErrorReport: StateFlow<AppErrorReport?> = _lastErrorReport.asStateFlow()
 
+    private val _latestPreview = MutableStateFlow<ScrapedContentPreview?>(null)
+    val latestPreview: StateFlow<ScrapedContentPreview?> = _latestPreview.asStateFlow()
+
+    fun setLatestPreview(preview: ScrapedContentPreview?) {
+        _latestPreview.value = preview
+    }
+
     // User-assembled batch queue for scraping several novels together
     private val _queuedNovels = MutableStateFlow<List<PendingScrapeTask>>(emptyList())
     val queuedNovels: StateFlow<List<PendingScrapeTask>> = _queuedNovels.asStateFlow()
