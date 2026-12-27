@@ -1,0 +1,669 @@
+package com.example.ui.studio
+
+import android.content.Intent
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CallMerge
+import androidx.compose.material.icons.rounded.CallSplit
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FileUpload
+import androidx.compose.material.icons.rounded.RecordVoiceOver
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.data.BookEntity
+import com.example.data.PronunciationRuleEntity
+import com.example.data.ReaderSettings
+import com.example.data.ReadingStatEntity
+import com.example.data.ScraperJobEntity
+import com.example.data.SiteProfileEntity
+import com.example.data.VocabEntity
+import com.example.engine.ScraperPreview
+import com.example.engine.SiteProfileCatalog
+import com.example.ui.LuminaViewModel
+import com.example.ui.theme.AppAppearance
+import kotlinx.coroutines.launch
+import java.time.LocalDate
+
+@Composable
+fun StudioScreen(
+    books: List<BookEntity>,
+    stats: List<ReadingStatEntity>,
+    vocab: List<VocabEntity>,
+    rules: List<PronunciationRuleEntity>,
+    jobs: List<ScraperJobEntity>,
+    siteProfiles: List<SiteProfileEntity>,
+    scraperPreview: ScraperPreview?,
+    isScraperBusy: Boolean,
+    scraperProgressText: String,
+    settings: ReaderSettings,
+    viewModel: LuminaViewModel,
+) {
+    var selectedTab by remember { mutableIntStateOf(0) }
+    val tabs = listOf("Convert & Tools", "Web Scraper", "Audio & Vocab", "Stats & Sync")
+
+    // Pick up URL sent from Library clipboard or Browser "Extract" button
+    var urlField by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        viewModel.consumePendingScraperUrl()?.let { url ->
+            urlField = url
+            selectedTab = 1
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .statusBarsPadding()
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
+            Text("Studio", style = MaterialTheme.typography.headlineLarge)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Batch convert, scrape novels, merge EPUBs, tune TTS rules, and sync.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        // Clean Progressive Disclosure Tabs
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            tabs.forEachIndexed { idx, label ->
+                FilterChip(
+                    selected = selectedTab == idx,
+                    onClick = { selectedTab = idx },
+                    label = { Text(label) },
+                    modifier = Modifier.testTag("studio_tab_$idx")
+                )
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            when (selectedTab) {
+                0 -> ConvertAndEpubToolsTab(books, viewModel)
+                1 -> WebScraperTab(
+                    initialUrl = urlField,
+                    onUrlChanged = { urlField = it },
+                    preview = scraperPreview,
+                    isBusy = isScraperBusy,
+                    progressText = scraperProgressText,
+                    jobs = jobs,
+                    profiles = siteProfiles,
+                    viewModel = viewModel
+                )
+                2 -> AudioAndVocabTab(rules, vocab, viewModel)
+                3 -> StatsAndSyncTab(stats, settings, viewModel)
+            }
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun ConvertAndEpubToolsTab(
+    books: List<BookEntity>,
+    viewModel: LuminaViewModel,
+) {
+    val context = LocalContext.current
+    var customTitle by remember { mutableStateOf("") }
+    var customAuthor by remember { mutableStateOf("") }
+    val selectedIds = remember { mutableStateListOf<Long>() }
+    var mergeTitle by remember { mutableStateOf("") }
+    var splitStart by remember { mutableStateOf("1") }
+    var splitEnd by remember { mutableStateOf("2") }
+
+    val batchPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.importFiles(
+                uris = uris,
+                getFileName = { uri ->
+                    runCatching {
+                        context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
+                        }
+                    }.getOrNull() ?: "converted_file.txt"
+                },
+                customTitle = customTitle,
+                customAuthor = customAuthor
+            )
+        }
+    }
+
+    StudioCard(title = "Batch Convert to EPUB") {
+        Text(
+            "Supports EPUB, TXT, MD, HTML, XHTML, FB2 & RTF. Automatically cleans malformed HTML, generates minimalist covers, and skips duplicates.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        OutlinedTextField(value = customTitle, onValueChange = { customTitle = it }, label = { Text("Override Title (single file)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(value = customAuthor, onValueChange = { customAuthor = it }, label = { Text("Override Author") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        Button(
+            onClick = { batchPicker.launch(arrayOf("*/*")) },
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Pick Files & Convert")
+        }
+    }
+
+    StudioCard(title = "Merge or Split EPUBs") {
+        books.take(8).forEach { b ->
+            val checked = selectedIds.contains(b.id)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        if (checked) selectedIds.remove(b.id) else selectedIds.add(b.id)
+                    }
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Checkbox(checked = checked, onCheckedChange = {
+                    if (checked) selectedIds.remove(b.id) else selectedIds.add(b.id)
+                })
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(b.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("${b.totalChapters} ch · ${b.author}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        OutlinedTextField(value = mergeTitle, onValueChange = { mergeTitle = it }, label = { Text("Merged Anthology Title") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        Button(
+            onClick = {
+                val chosen = books.filter { selectedIds.contains(it.id) }
+                viewModel.mergeBooksToEpub(chosen, mergeTitle)
+                selectedIds.clear()
+                mergeTitle = ""
+            },
+            enabled = selectedIds.size >= 2,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Icon(Icons.Rounded.CallMerge, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Merge Selected (${selectedIds.size})")
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(value = splitStart, onValueChange = { splitStart = it }, label = { Text("From Ch") }, singleLine = true, modifier = Modifier.weight(1f))
+            OutlinedTextField(value = splitEnd, onValueChange = { splitEnd = it }, label = { Text("To Ch") }, singleLine = true, modifier = Modifier.weight(1f))
+        }
+        OutlinedButton(
+            onClick = {
+                val target = books.firstOrNull { selectedIds.contains(it.id) } ?: books.firstOrNull()
+                if (target != null) {
+                    viewModel.splitBookToEpub(target, splitStart.toIntOrNull() ?: 1, splitEnd.toIntOrNull() ?: 1)
+                }
+            },
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Icon(Icons.Rounded.CallSplit, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Split Selected Range to EPUB")
+        }
+    }
+}
+
+@Composable
+private fun WebScraperTab(
+    initialUrl: String,
+    onUrlChanged: (String) -> Unit,
+    preview: ScraperPreview?,
+    isBusy: Boolean,
+    progressText: String,
+    jobs: List<ScraperJobEntity>,
+    profiles: List<SiteProfileEntity>,
+    viewModel: LuminaViewModel,
+) {
+    var mirrorUrl by remember { mutableStateOf("") }
+    var title by remember { mutableStateOf("") }
+    var author by remember { mutableStateOf("") }
+    var startCh by remember { mutableStateOf("1") }
+    var endCh by remember { mutableStateOf("10") }
+    var wifiOnly by remember { mutableStateOf(true) }
+    var showProfiles by remember { mutableStateOf(false) }
+
+    val matched = remember(initialUrl, profiles) {
+        if (initialUrl.isBlank()) null else SiteProfileCatalog.findBestProfile(initialUrl, profiles)
+    }
+
+    StudioCard(title = "Web Novel Downloader & Compiler") {
+        Text(
+            "Tailored selectors for ${SiteProfileCatalog.allProfiles.size} sites (NovelBin, WTR-Lab, NovelFull, Royal Road, AO3, Syosetu, SpaceBattles, & more). Includes backoff/jitter, cookie sharing & HTML sanitization.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        OutlinedTextField(
+            value = initialUrl,
+            onValueChange = onUrlChanged,
+            label = { Text("Novel TOC or Chapter URL") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        if (matched != null) {
+            Text(
+                "Matched profile: ${matched.displayName} (${matched.bodySelector})",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
+        OutlinedTextField(
+            value = mirrorUrl,
+            onValueChange = { mirrorUrl = it },
+            label = { Text("Backup Mirror URL (optional)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(value = startCh, onValueChange = { startCh = it }, label = { Text("Start Ch") }, singleLine = true, modifier = Modifier.weight(1f))
+            OutlinedTextField(value = endCh, onValueChange = { endCh = it }, label = { Text("End Ch") }, singleLine = true, modifier = Modifier.weight(1f))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Wi-Fi only background updates", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+            Switch(checked = wifiOnly, onCheckedChange = { wifiOnly = it })
+        }
+
+        if (isBusy) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            if (progressText.isNotBlank()) {
+                Text(progressText, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+            }
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = { viewModel.previewNovelUrl(initialUrl, mirrorUrl) },
+                enabled = !isBusy && initialUrl.isNotBlank(),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Live Preview")
+            }
+            Button(
+                onClick = {
+                    viewModel.startScrapeToEpub(
+                        url = initialUrl,
+                        mirrorUrl = mirrorUrl,
+                        title = title,
+                        author = author,
+                        startChapter = startCh.toIntOrNull() ?: 1,
+                        endChapter = endCh.toIntOrNull() ?: 10,
+                        wifiOnly = wifiOnly
+                    )
+                },
+                enabled = !isBusy && initialUrl.isNotBlank(),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Compile EPUB")
+            }
+        }
+
+        if (preview != null) {
+            Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(preview.title, style = MaterialTheme.typography.titleMedium)
+                    Text("${preview.author} · ${preview.detectedChapterCount} chapter links · ${preview.repairedIssues} HTML fixes", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    Text(preview.sampleExcerpt.take(220), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+
+    // Supported Site Profiles expandable card
+    StudioCard(title = "Site Selector Profiles (${SiteProfileCatalog.allProfiles.size})") {
+        TextButton(onClick = { showProfiles = !showProfiles }) {
+            Text(if (showProfiles) "Hide Built-In Site List" else "Browse All Supported Sites")
+        }
+        if (showProfiles) {
+            SiteProfileCatalog.allProfiles.forEach { p ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(p.displayName, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                    Text(p.domain, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+
+    if (jobs.isNotEmpty()) {
+        StudioCard(title = "Download Queue (${jobs.size})") {
+            jobs.forEach { job ->
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(job.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("${job.status} · Ch. ${job.startChapter}–${job.endChapter}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (job.status == "FAILED") {
+                        TextButton(onClick = {
+                            viewModel.startScrapeToEpub(job.sourceUrl, job.mirrorUrl, job.title, job.author, job.startChapter, job.endChapter, job.wifiOnly)
+                        }) { Text("Retry") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AudioAndVocabTab(
+    rules: List<PronunciationRuleEntity>,
+    vocab: List<VocabEntity>,
+    viewModel: LuminaViewModel,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var pattern by remember { mutableStateOf("") }
+    var replacement by remember { mutableStateOf("") }
+    var isRegex by remember { mutableStateOf(false) }
+
+    StudioCard(title = "Pronunciation Dictionary (Regex)") {
+        Text(
+            "Override character names, acronyms, or foreign words so TTS reads them smoothly.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(value = pattern, onValueChange = { pattern = it }, label = { Text("Word / Regex") }, singleLine = true, modifier = Modifier.weight(1f))
+            OutlinedTextField(value = replacement, onValueChange = { replacement = it }, label = { Text("Say as") }, singleLine = true, modifier = Modifier.weight(1f))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = isRegex, onCheckedChange = { isRegex = it })
+            Text("Regex pattern", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+            Button(onClick = {
+                viewModel.addPronunciationRule(pattern, replacement, isRegex)
+                pattern = ""; replacement = ""
+            }, shape = RoundedCornerShape(12.dp)) {
+                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp)); Text("Add")
+            }
+        }
+        rules.forEach { rule ->
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Switch(checked = rule.isEnabled, onCheckedChange = { viewModel.togglePronunciationRule(rule) })
+                Spacer(Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("${rule.pattern} → ${rule.replacement}", style = MaterialTheme.typography.bodyMedium)
+                    if (rule.isRegex) Text("REGEX", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                }
+                IconButton(onClick = { viewModel.ttsEngine.speakPreviewWord(rule.pattern.replace("\\b", "")) }) {
+                    Icon(Icons.Rounded.VolumeUp, contentDescription = "Test pronunciation", modifier = Modifier.size(18.dp))
+                }
+                IconButton(onClick = { viewModel.deletePronunciationRule(rule) }) {
+                    Icon(Icons.Rounded.Delete, contentDescription = "Delete rule", modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+    }
+
+    StudioCard(title = "Saved Vocabulary (${vocab.size})") {
+        if (vocab.isEmpty()) {
+            Text("Long-press paragraphs in the Reader to save vocabulary with context sentences.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
+            vocab.forEach { v ->
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("${v.word} (${v.targetLanguage})", style = MaterialTheme.typography.titleMedium)
+                        Text(v.translation, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                        if (v.contextSentence.isNotBlank()) {
+                            Text(v.contextSentence, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
+                        }
+                    }
+                    IconButton(onClick = { viewModel.deleteVocab(v) }) {
+                        Icon(Icons.Rounded.Delete, contentDescription = "Delete word", modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            OutlinedButton(onClick = {
+                scope.launch {
+                    val csv = viewModel.repository.exportVocabCsv(ankiTsv = false)
+                    context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                        type = "text/csv"; putExtra(Intent.EXTRA_TEXT, csv)
+                    }, "Export CSV"))
+                }
+            }) {
+                Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp)); Text("CSV")
+            }
+            OutlinedButton(onClick = {
+                scope.launch {
+                    val tsv = viewModel.repository.exportVocabCsv(ankiTsv = true)
+                    context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                        type = "text/tab-separated-values"; putExtra(Intent.EXTRA_TEXT, tsv)
+                    }, "Export Anki Deck"))
+                }
+            }) {
+                Icon(Icons.Rounded.RecordVoiceOver, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp)); Text("Anki Deck")
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatsAndSyncTab(
+    stats: List<ReadingStatEntity>,
+    settings: ReaderSettings,
+    viewModel: LuminaViewModel,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val totalMins = remember(stats) { (stats.sumOf { it.readingSeconds } / 60L).toInt() }
+    val totalPages = remember(stats) { stats.sumOf { it.pagesTurned } }
+    val streak = remember(stats) { viewModel.currentStreakDays(stats) }
+
+    var davUrl by remember(settings.webDavUrl) { mutableStateOf(settings.webDavUrl) }
+    var davUser by remember(settings.webDavUser) { mutableStateOf(settings.webDavUser) }
+    var davPass by remember(settings.webDavPass) { mutableStateOf(settings.webDavPass) }
+
+    // App-wide Appearance (Dark / Grey / Light)
+    StudioCard(title = "App Appearance") {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AppAppearance.entries.forEach { mode ->
+                FilterChip(
+                    selected = settings.appAppearance == mode.id,
+                    onClick = { viewModel.updateSettings { it.copy(appAppearance = mode.id) } },
+                    label = { Text(mode.label) }
+                )
+            }
+        }
+        Surface(color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f), shape = RoundedCornerShape(12.dp)) {
+            Text(
+                viewModel.repository.aiRepository.statusNotice,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.padding(12.dp)
+            )
+        }
+    }
+
+    // Reading Stats & Heat Map
+    StudioCard(title = "Reading Statistics & Heat Map") {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            StatMetric("Streak", "${streak} days")
+            StatMetric("Total Time", "${totalMins}m")
+            StatMetric("Pages", "$totalPages")
+        }
+        Spacer(Modifier.height(6.dp))
+        val statMap = remember(stats) { stats.associateBy { it.dateKey } }
+        val baseColor = MaterialTheme.colorScheme.outlineVariant
+        val accentColor = MaterialTheme.colorScheme.primary
+        val today = remember { LocalDate.now() }
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(82.dp)
+        ) {
+            val cols = 14
+            val rows = 3
+            val gap = 6.dp.toPx()
+            val cellW = (size.width - gap * (cols - 1)) / cols
+            val cellH = (size.height - gap * (rows - 1)) / rows
+            for (i in 0 until cols * rows) {
+                val daysAgo = (cols * rows - 1) - i
+                val dateKey = today.minusDays(daysAgo.toLong()).toString()
+                val mins = ((statMap[dateKey]?.readingSeconds ?: 0L) / 60L).toFloat()
+                val intensity = (mins / 45f).coerceIn(0f, 1f)
+                val col = i / rows
+                val row = i % rows
+                val color = if (intensity <= 0f) baseColor else accentColor.copy(alpha = 0.28f + intensity * 0.72f)
+                drawRoundRect(
+                    color = color,
+                    topLeft = Offset(col * (cellW + gap), row * (cellH + gap)),
+                    size = Size(cellW, cellH),
+                    cornerRadius = CornerRadius(6f, 6f)
+                )
+            }
+        }
+    }
+
+    // WebDAV Cloud Sync & Local Backup
+    StudioCard(title = "Backup & WebDAV Sync") {
+        OutlinedTextField(value = davUrl, onValueChange = { davUrl = it }, label = { Text("WebDAV JSON URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(value = davUser, onValueChange = { davUser = it }, label = { Text("User") }, singleLine = true, modifier = Modifier.weight(1f))
+            OutlinedTextField(value = davPass, onValueChange = { davPass = it }, label = { Text("Password") }, singleLine = true, modifier = Modifier.weight(1f))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            Button(
+                onClick = { viewModel.pushWebDavSync(davUrl, davUser, davPass) },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Icon(Icons.Rounded.CloudDone, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp)); Text("Push Sync")
+            }
+            OutlinedButton(
+                onClick = { viewModel.pullWebDavSync(davUrl, davUser, davPass) },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(12.dp)
+            ) { Text("Restore") }
+        }
+        OutlinedButton(
+            onClick = {
+                scope.launch {
+                    val json = viewModel.repository.buildBackupJson()
+                    context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                        type = "application/json"; putExtra(Intent.EXTRA_TEXT, json)
+                    }, "Export Backup JSON"))
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Text("Export Local Backup (JSON)")
+        }
+    }
+}
+
+@Composable
+private fun StatMetric(label: String, value: String) {
+    Column(horizontalAlignment = Alignment.Start) {
+        Text(value, style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.primary)
+        Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun StudioCard(
+    title: String,
+    content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 2.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            content = {
+                Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                content()
+            }
+        )
+    }
+}

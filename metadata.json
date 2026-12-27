@@ -1,0 +1,6 @@
+{
+  "name": "Lumina",
+  "description": "Fast, distraction-free EPUB reader with glowing word-by-word text-to-speech, batch document converter, web novel compiler, EPUB merge/split tools, smart tagging, and passage translation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
