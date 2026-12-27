@@ -85,6 +85,14 @@ data class ReaderSettings(
     val browserBlockImages: Boolean = false,
     val browserDesktopUa: Boolean = false,
     val browserUserscripts: Boolean = true,
+    val aiProvider: String = "openai",
+    val aiApiKey: String = "",
+    val aiModel: String = "gpt-4o-mini",
+    val aiBaseUrl: String = "https://api.openai.com/v1/chat/completions",
+    val appLockEnabled: Boolean = false,
+    val appLockBiometricsEnabled: Boolean = true,
+    val appLockPasswordHash: String = "",
+    val appLockSalt: String = "",
 )
 
 class ReaderSettingsStore(private val context: Context) {
@@ -127,6 +135,14 @@ class ReaderSettingsStore(private val context: Context) {
         val BROWSER_BLOCK_IMG = booleanPreferencesKey("browser_block_img")
         val BROWSER_DESKTOP_UA = booleanPreferencesKey("browser_desktop_ua")
         val BROWSER_USERSCRIPTS = booleanPreferencesKey("browser_userscripts")
+        val AI_PROVIDER = stringPreferencesKey("ai_provider")
+        val AI_API_KEY = stringPreferencesKey("ai_api_key")
+        val AI_MODEL = stringPreferencesKey("ai_model")
+        val AI_BASE_URL = stringPreferencesKey("ai_base_url")
+        val APP_LOCK_ENABLED = booleanPreferencesKey("app_lock_enabled")
+        val APP_LOCK_BIOMETRICS = booleanPreferencesKey("app_lock_biometrics")
+        val APP_LOCK_HASH = stringPreferencesKey("app_lock_hash")
+        val APP_LOCK_SALT = stringPreferencesKey("app_lock_salt")
     }
 
     val settingsFlow: Flow<ReaderSettings> = context.luminaPrefs.data.map { p ->
@@ -169,6 +185,14 @@ class ReaderSettingsStore(private val context: Context) {
             browserBlockImages = p[Keys.BROWSER_BLOCK_IMG] ?: false,
             browserDesktopUa = p[Keys.BROWSER_DESKTOP_UA] ?: false,
             browserUserscripts = p[Keys.BROWSER_USERSCRIPTS] ?: true,
+            aiProvider = p[Keys.AI_PROVIDER] ?: "openai",
+            aiApiKey = p[Keys.AI_API_KEY] ?: "",
+            aiModel = p[Keys.AI_MODEL] ?: "gpt-4o-mini",
+            aiBaseUrl = p[Keys.AI_BASE_URL] ?: "https://api.openai.com/v1/chat/completions",
+            appLockEnabled = p[Keys.APP_LOCK_ENABLED] ?: false,
+            appLockBiometricsEnabled = p[Keys.APP_LOCK_BIOMETRICS] ?: true,
+            appLockPasswordHash = p[Keys.APP_LOCK_HASH] ?: "",
+            appLockSalt = p[Keys.APP_LOCK_SALT] ?: "",
         )
     }
 
@@ -213,6 +237,14 @@ class ReaderSettingsStore(private val context: Context) {
                 browserBlockImages = p[Keys.BROWSER_BLOCK_IMG] ?: false,
                 browserDesktopUa = p[Keys.BROWSER_DESKTOP_UA] ?: false,
                 browserUserscripts = p[Keys.BROWSER_USERSCRIPTS] ?: true,
+                aiProvider = p[Keys.AI_PROVIDER] ?: "openai",
+                aiApiKey = p[Keys.AI_API_KEY] ?: "",
+                aiModel = p[Keys.AI_MODEL] ?: "gpt-4o-mini",
+                aiBaseUrl = p[Keys.AI_BASE_URL] ?: "https://api.openai.com/v1/chat/completions",
+                appLockEnabled = p[Keys.APP_LOCK_ENABLED] ?: false,
+                appLockBiometricsEnabled = p[Keys.APP_LOCK_BIOMETRICS] ?: true,
+                appLockPasswordHash = p[Keys.APP_LOCK_HASH] ?: "",
+                appLockSalt = p[Keys.APP_LOCK_SALT] ?: "",
             )
             val next = transform(current)
             p[Keys.APP_APPEARANCE] = next.appAppearance
@@ -253,6 +285,14 @@ class ReaderSettingsStore(private val context: Context) {
             p[Keys.BROWSER_BLOCK_IMG] = next.browserBlockImages
             p[Keys.BROWSER_DESKTOP_UA] = next.browserDesktopUa
             p[Keys.BROWSER_USERSCRIPTS] = next.browserUserscripts
+            p[Keys.AI_PROVIDER] = next.aiProvider
+            p[Keys.AI_API_KEY] = next.aiApiKey
+            p[Keys.AI_MODEL] = next.aiModel
+            p[Keys.AI_BASE_URL] = next.aiBaseUrl
+            p[Keys.APP_LOCK_ENABLED] = next.appLockEnabled
+            p[Keys.APP_LOCK_BIOMETRICS] = next.appLockBiometricsEnabled
+            p[Keys.APP_LOCK_HASH] = next.appLockPasswordHash
+            p[Keys.APP_LOCK_SALT] = next.appLockSalt
         }
     }
 

@@ -14,7 +14,7 @@ import com.example.data.GlossaryEntryEntity
 import com.example.data.HighlightEntity
 import com.example.data.LuminaDatabase
 import com.example.data.LuminaRepository
-import com.example.data.PlaceholderAiRepository
+import com.example.data.UniversalAiRepository
 import com.example.data.PronunciationRuleEntity
 import com.example.data.ReaderSettings
 import com.example.data.ReaderSettingsStore
@@ -59,11 +59,14 @@ data class ReaderSessionState(
 class LuminaViewModel(application: Application) : AndroidViewModel(application) {
     private val db = LuminaDatabase.getInstance(application)
     val settingsStore = ReaderSettingsStore(application)
+    private val universalAiRepository = UniversalAiRepository(
+        settingsProvider = { settings.value }
+    )
     val repository = LuminaRepository(
         context = application,
         dao = db.luminaDao(),
         settingsStore = settingsStore,
-        aiRepository = PlaceholderAiRepository()
+        aiRepository = universalAiRepository
     )
 
     val books: StateFlow<List<BookEntity>> = repository.books
@@ -371,7 +374,7 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
                     val merged = (book.tags.split(",").map { it.trim() } + res.data)
                         .filter { it.isNotBlank() }.distinct().joinToString(", ")
                     repository.updateBookTags(book.id, merged)
-                    showToast(if (res.isPlaceholder) "Sample tags added (enable Firebase AI Logic for smart tagging)" else "Tags updated")
+                    showToast("Smart tags updated")
                 }
                 is AiResult.Error -> showToast(res.message)
             }
@@ -829,6 +832,16 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
             cursor = cursor.minusDays(1)
         }
         return streak
+    }
+
+    fun testAiConnection() {
+        viewModelScope.launch {
+            showToast("Testing AI connection…")
+            when (val res = universalAiRepository.testConnection()) {
+                is AiResult.Success -> showToast("Connected! Model replied: ${res.data.take(32)}")
+                is AiResult.Error -> showToast(res.message)
+            }
+        }
     }
 
     override fun onCleared() {

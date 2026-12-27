@@ -33,8 +33,15 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.ui.security.AppLockScreen
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
@@ -81,12 +88,44 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val settings by viewModel.settings.collectAsStateWithLifecycle()
+            var isUnlocked by remember { mutableStateOf(false) }
+            var hadLockEnabled by remember { mutableStateOf<Boolean?>(null) }
+            val lifecycleOwner = LocalLifecycleOwner.current
+
+            LaunchedEffect(settings.appLockEnabled) {
+                if (hadLockEnabled == false && settings.appLockEnabled) {
+                    // Keep the user unlocked while they finish configuring their password
+                    isUnlocked = true
+                }
+                hadLockEnabled = settings.appLockEnabled
+            }
+
+            // Re-lock cleanly whenever the app leaves the foreground (if App Lock is enabled)
+            DisposableEffect(lifecycleOwner, settings.appLockEnabled) {
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_STOP && settings.appLockEnabled) {
+                        isUnlocked = false
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+            }
+
             LuminaTheme(appearance = AppAppearance.fromId(settings.appAppearance)) {
-                LuminaApp(
-                    viewModel = viewModel,
-                    volumeEvents = volumeEvents,
-                    onReaderVisibilityChanged = { isInReader = it }
-                )
+                if (settings.appLockEnabled && !isUnlocked) {
+                    AppLockScreen(
+                        biometricsEnabled = settings.appLockBiometricsEnabled,
+                        passwordSalt = settings.appLockSalt,
+                        passwordHash = settings.appLockPasswordHash,
+                        onUnlocked = { isUnlocked = true }
+                    )
+                } else {
+                    LuminaApp(
+                        viewModel = viewModel,
+                        volumeEvents = volumeEvents,
+                        onReaderVisibilityChanged = { isInReader = it }
+                    )
+                }
             }
         }
     }

@@ -33,6 +33,15 @@ import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import com.example.data.AiProviderPreset
+import com.example.ui.security.AppLockSecurity
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
@@ -538,6 +547,12 @@ private fun StatsAndSyncTab(
     var davUser by remember(settings.webDavUser) { mutableStateOf(settings.webDavUser) }
     var davPass by remember(settings.webDavPass) { mutableStateOf(settings.webDavPass) }
 
+    var apiKeyDraft by remember(settings.aiApiKey) { mutableStateOf(settings.aiApiKey) }
+    var modelDraft by remember(settings.aiModel) { mutableStateOf(settings.aiModel) }
+    var baseUrlDraft by remember(settings.aiBaseUrl) { mutableStateOf(settings.aiBaseUrl) }
+    var showKey by remember { mutableStateOf(false) }
+    val activePreset = AiProviderPreset.fromId(settings.aiProvider)
+
     // App-wide Appearance (Dark / Grey / Light)
     StudioCard(title = "App Appearance") {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -549,13 +564,224 @@ private fun StatsAndSyncTab(
                 )
             }
         }
-        Surface(color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f), shape = RoundedCornerShape(12.dp)) {
-            Text(
-                viewModel.repository.aiRepository.statusNotice,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.padding(12.dp)
+    }
+
+    // Universal BYOK AI Provider & API Key
+    StudioCard(title = "AI Provider & API Key") {
+        Text(
+            "Stored locally on your device. Supports OpenAI, Groq, Gemini, Claude, OpenRouter, DeepSeek, Mistral, Together, or any custom OpenAI-compatible URL (e.g. Ollama).",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            AiProviderPreset.entries.forEach { preset ->
+                FilterChip(
+                    selected = settings.aiProvider == preset.id,
+                    onClick = {
+                        modelDraft = preset.defaultModel
+                        baseUrlDraft = preset.defaultEndpoint
+                        viewModel.updateSettings {
+                            it.copy(
+                                aiProvider = preset.id,
+                                aiModel = preset.defaultModel,
+                                aiBaseUrl = preset.defaultEndpoint
+                            )
+                        }
+                    },
+                    label = { Text(preset.label) }
+                )
+            }
+        }
+        OutlinedTextField(
+            value = apiKeyDraft,
+            onValueChange = { apiKeyDraft = it },
+            label = { Text(if (activePreset.requiresKey) "${activePreset.label} API Key" else "API Key (optional)") },
+            leadingIcon = { Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(18.dp)) },
+            trailingIcon = {
+                IconButton(onClick = { showKey = !showKey }) {
+                    Icon(
+                        imageVector = if (showKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        contentDescription = if (showKey) "Hide key" else "Show key"
+                    )
+                }
+            },
+            visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
+            singleLine = true,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("studio_api_key_input")
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                value = modelDraft,
+                onValueChange = { modelDraft = it },
+                label = { Text("Model ID") },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
             )
+        }
+        OutlinedTextField(
+            value = baseUrlDraft,
+            onValueChange = { baseUrlDraft = it },
+            label = { Text("Endpoint Base URL") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Button(
+                onClick = {
+                    viewModel.updateSettings {
+                        it.copy(
+                            aiApiKey = apiKeyDraft.trim(),
+                            aiModel = modelDraft.trim().ifBlank { activePreset.defaultModel },
+                            aiBaseUrl = baseUrlDraft.trim().ifBlank { activePreset.defaultEndpoint }
+                        )
+                    }
+                    viewModel.showToast("Saved ${activePreset.label} settings")
+                },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(12.dp)
+            ) { Text("Save Key") }
+            OutlinedButton(
+                onClick = {
+                    viewModel.updateSettings {
+                        it.copy(
+                            aiApiKey = apiKeyDraft.trim(),
+                            aiModel = modelDraft.trim().ifBlank { activePreset.defaultModel },
+                            aiBaseUrl = baseUrlDraft.trim().ifBlank { activePreset.defaultEndpoint }
+                        )
+                    }
+                    viewModel.testAiConnection()
+                },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(12.dp)
+            ) { Text("Test") }
+        }
+        if (apiKeyDraft.isNotBlank()) {
+            TextButton(onClick = {
+                apiKeyDraft = ""
+                viewModel.updateSettings { it.copy(aiApiKey = "") }
+                viewModel.showToast("API key cleared")
+            }) {
+                Text("Clear Saved Key", color = MaterialTheme.colorScheme.error)
+            }
+        }
+    }
+
+    // Optional App Lock (Fingerprint, Face Recognition & Password)
+    var newPassword by remember { mutableStateOf("") }
+    var showNewPass by remember { mutableStateOf(false) }
+    val bioReady = remember { AppLockSecurity.isBiometricAvailable(context) }
+
+    StudioCard(title = "App Lock & Privacy (Optional)") {
+        Text(
+            "Lock Lumina on launch with fingerprint, face recognition, and/or a password stored as a salted hash on your device.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable {
+                    viewModel.updateSettings { it.copy(appLockEnabled = !it.appLockEnabled) }
+                },
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(8.dp))
+            Text("Require Unlock on Open", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+            Switch(
+                checked = settings.appLockEnabled,
+                onCheckedChange = { c ->
+                    viewModel.updateSettings { it.copy(appLockEnabled = c) }
+                    viewModel.showToast(if (c) "App lock enabled" else "App lock turned off")
+                },
+                modifier = Modifier.testTag("studio_app_lock_switch")
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable {
+                    viewModel.updateSettings { it.copy(appLockBiometricsEnabled = !it.appLockBiometricsEnabled) }
+                },
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Rounded.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(8.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Fingerprint & Face Recognition", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    if (bioReady) "Supported on this device" else "Set up biometrics in Android Settings",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = settings.appLockBiometricsEnabled,
+                onCheckedChange = { c ->
+                    viewModel.updateSettings { it.copy(appLockBiometricsEnabled = c) }
+                }
+            )
+        }
+        OutlinedTextField(
+            value = newPassword,
+            onValueChange = { newPassword = it },
+            label = { Text(if (settings.appLockPasswordHash.isNotBlank()) "Change Password / PIN" else "Set Password / PIN") },
+            visualTransformation = if (showNewPass) VisualTransformation.None else PasswordVisualTransformation(),
+            trailingIcon = {
+                IconButton(onClick = { showNewPass = !showNewPass }) {
+                    Icon(
+                        imageVector = if (showNewPass) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        contentDescription = if (showNewPass) "Hide password" else "Show password"
+                    )
+                }
+            },
+            singleLine = true,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("studio_app_password_input")
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Button(
+                onClick = {
+                    val trimmed = newPassword.trim()
+                    if (trimmed.length < 4) {
+                        viewModel.showToast("Use at least 4 characters for your password")
+                    } else {
+                        val salt = AppLockSecurity.generateSalt()
+                        val hash = AppLockSecurity.hashPassword(trimmed, salt)
+                        viewModel.updateSettings {
+                            it.copy(
+                                appLockEnabled = true,
+                                appLockSalt = salt,
+                                appLockPasswordHash = hash
+                            )
+                        }
+                        newPassword = ""
+                        viewModel.showToast("App password saved & lock enabled")
+                    }
+                },
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.weight(1f)
+            ) { Text("Save Password") }
+            if (settings.appLockPasswordHash.isNotBlank()) {
+                OutlinedButton(
+                    onClick = {
+                        viewModel.updateSettings {
+                            it.copy(appLockPasswordHash = "", appLockSalt = "")
+                        }
+                        viewModel.showToast("App password removed")
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) { Text("Clear") }
+            }
         }
     }
 

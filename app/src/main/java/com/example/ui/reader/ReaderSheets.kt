@@ -519,7 +519,7 @@ fun ReaderToolsSheetContent(
             2 -> {
                 Surface(color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f), shape = RoundedCornerShape(12.dp)) {
                     Text(
-                        aiNotice.ifBlank { "Placeholder preview — enable Firebase AI Logic for live Gemini recaps & translation." },
+                        aiNotice.ifBlank { "Add any API key (OpenAI, Groq, Gemini, Claude, OpenRouter, or custom) in Studio → Stats & Sync." },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
                         modifier = Modifier.padding(12.dp)

@@ -399,7 +399,7 @@ fun BrowserScreen(
                         Spacer(Modifier.width(4.dp)); Text("Picker")
                     }
                     TextButton(onClick = {
-                        translationBanner = "Auto-translate preview (${settings.targetTranslationLang}): enable Firebase AI Logic for live page translation."
+                        translationBanner = "Auto-translate (${settings.targetTranslationLang}): powered by your configured API key in Studio → Stats & Sync."
                         showMenuSheet = false
                     }) {
                         Icon(Icons.Rounded.Translate, contentDescription = null, modifier = Modifier.size(18.dp))
