@@ -1,6 +1,8 @@
 package com.example.ui.browser
 
 import android.annotation.SuppressLint
+import android.os.Handler
+import android.os.Looper
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -8,14 +10,21 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -33,8 +42,10 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Colorize
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Home
@@ -54,14 +65,17 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -70,6 +84,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.data.BrowserBookmarkEntity
 import com.example.data.ReaderSettings
+import com.example.data.SiteProfileEntity
+import com.example.engine.BrowserPageScanResult
+import com.example.engine.ChapterDetector
 import com.example.engine.SiteProfileCatalog
 import com.example.engine.WebNovelScraper
 import com.example.ui.LuminaViewModel
@@ -80,7 +97,10 @@ import java.io.ByteArrayInputStream
 @Composable
 fun BrowserScreen(
     bookmarks: List<BrowserBookmarkEntity>,
+    siteProfiles: List<SiteProfileEntity>,
     settings: ReaderSettings,
+    isScraperBusy: Boolean,
+    scraperProgressText: String,
     viewModel: LuminaViewModel,
     onExtractToScraper: (String) -> Unit,
     onOpenBook: (Long) -> Unit,
@@ -90,12 +110,16 @@ fun BrowserScreen(
     var pageTitle by remember { mutableStateOf("") }
     var loadProgress by remember { mutableIntStateOf(0) }
     var showMenuSheet by remember { mutableStateOf(false) }
+    var showAutoScrapeSheet by remember { mutableStateOf(false) }
+    var scanResult by remember { mutableStateOf<BrowserPageScanResult?>(null) }
+    var bannerDismissedForUrl by remember { mutableStateOf("") }
     var pickedSelectorInfo by remember { mutableStateOf<Pair<String, String>?>(null) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var translationBanner by remember { mutableStateOf("") }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
-    val matchedProfile = remember(currentUrl) {
-        if (currentUrl.isBlank()) null else SiteProfileCatalog.findBestProfile(currentUrl)
+    val matchedProfile = remember(currentUrl, siteProfiles) {
+        if (currentUrl.isBlank()) null else SiteProfileCatalog.findBestProfile(currentUrl, siteProfiles)
     }
 
     fun navigateTo(raw: String) {
@@ -104,8 +128,17 @@ fun BrowserScreen(
         val full = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) trimmed else "https://$trimmed"
         currentUrl = full
         urlInput = full
+        scanResult = null
         webViewRef?.loadUrl(full)
     }
+
+    fun triggerRescan() {
+        webViewRef?.evaluateJavascript(ChapterDetector.USERSCRIPT_AUTO_SCAN_PAGE, null)
+    }
+
+    val hasAutoDetectMatch = scanResult != null &&
+        bannerDismissedForUrl != scanResult?.pageUrl &&
+        ((scanResult?.totalChapters ?: 0) >= 1 || !scanResult?.tocUrl.isNullOrBlank())
 
     Column(
         modifier = Modifier
@@ -126,6 +159,7 @@ fun BrowserScreen(
                 else {
                     currentUrl = ""
                     urlInput = ""
+                    scanResult = null
                 }
             }) {
                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
@@ -148,7 +182,7 @@ fun BrowserScreen(
                         keyboardActions = KeyboardActions(onGo = { navigateTo(urlInput) }),
                         decorationBox = { inner ->
                             if (urlInput.isEmpty()) {
-                                Text("Search or paste novel URL…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("Paste novel intro or TOC URL…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             inner()
                         },
@@ -201,7 +235,7 @@ fun BrowserScreen(
             ) {
                 Text("Novel Browser", style = MaterialTheme.typography.headlineMedium)
                 Text(
-                    "Ad-blocked browsing with cookie sharing, instant reader mode, and 57 built-in novel site profiles.",
+                    "Open any novel's intro page or Table of Contents — Lumina automatically detects chapters, filters out non-chapter clutter, and compiles full chapters into an offline EPUB.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -261,13 +295,26 @@ fun BrowserScreen(
                             addJavascriptInterface(object {
                                 @JavascriptInterface
                                 fun onElementPicked(selector: String, sample: String) {
-                                    pickedSelectorInfo = selector to sample
+                                    mainHandler.post {
+                                        pickedSelectorInfo = selector to sample
+                                    }
+                                }
+
+                                @JavascriptInterface
+                                fun onPageScanned(json: String) {
+                                    val result = ChapterDetector.scanFromWebViewJson(json, siteProfiles)
+                                    mainHandler.post {
+                                        if (result != null) {
+                                            scanResult = result
+                                        }
+                                    }
                                 }
                             }, "LuminaBridge")
                             webChromeClient = object : WebChromeClient() {
                                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                                     loadProgress = newProgress
                                 }
+
                                 override fun onReceivedTitle(view: WebView?, title: String?) {
                                     pageTitle = title.orEmpty()
                                 }
@@ -296,6 +343,12 @@ fun BrowserScreen(
                                     if (settings.browserUserscripts) {
                                         view?.evaluateJavascript(WebNovelScraper.USERSCRIPT_UNLOCK_COPY, null)
                                     }
+                                    // Automatic chapter scan on every loaded page (handles intro, TOC & JS-rendered lists)
+                                    view?.evaluateJavascript(ChapterDetector.USERSCRIPT_AUTO_SCAN_PAGE, null)
+                                    // Re-scan once more shortly after load to catch delayed AJAX chapter lists
+                                    mainHandler.postDelayed({
+                                        view?.evaluateJavascript(ChapterDetector.USERSCRIPT_AUTO_SCAN_PAGE, null)
+                                    }, 1600L)
                                 }
                             }
                             loadUrl(currentUrl)
@@ -310,55 +363,219 @@ fun BrowserScreen(
                     modifier = Modifier.fillMaxSize()
                 )
 
-                // Subtle Floating Action Pills: Instant Reader Mode & Extract to EPUB
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Surface(
-                        onClick = {
-                            webViewRef?.evaluateJavascript("(document.body.innerText || '').slice(0, 25000);") { raw ->
-                                val decoded = raw.orEmpty()
-                                    .removeSurrounding("\"")
-                                    .replace("\\n", "\n")
-                                    .replace("\\\"", "\"")
-                                viewModel.savePageTextAsBook(pageTitle.ifBlank { "Web Chapter" }, currentUrl, decoded, onOpenBook)
+                // Left-edge swipe-right gesture to go back smoothly inside WebView
+                if (settings.gesturesEnabled) {
+                    var edgeDrag by remember { mutableFloatStateOf(0f) }
+                    Box(
+                        modifier = Modifier
+                            .width(20.dp)
+                            .fillMaxHeight()
+                            .align(Alignment.CenterStart)
+                            .pointerInput(Unit) {
+                                detectHorizontalDragGestures(
+                                    onDragStart = { edgeDrag = 0f },
+                                    onHorizontalDrag = { _, dragAmount -> edgeDrag += dragAmount },
+                                    onDragEnd = {
+                                        if (edgeDrag > 100f) {
+                                            val wv = webViewRef
+                                            if (wv != null && wv.canGoBack()) wv.goBack()
+                                            else {
+                                                currentUrl = ""
+                                                urlInput = ""
+                                                scanResult = null
+                                            }
+                                        }
+                                        edgeDrag = 0f
+                                    }
+                                )
                             }
-                        },
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
-                        shadowElevation = 6.dp
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    )
+                }
+
+                // Bottom area: Live Auto-Detection Banner + Download Progress OR Floating Action Pills
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalAlignment = Alignment.End
+                ) {
+                    // Compact live compile progress banner
+                    AnimatedVisibility(visible = isScraperBusy) {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shadowElevation = 6.dp,
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Icon(Icons.Rounded.MenuBook, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                            Text("Reader", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        scraperProgressText.ifBlank { "Downloading chapters to EPUB…" },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(onClick = { viewModel.cancelActiveScrape() }) {
+                                        Text("Stop")
+                                    }
+                                }
+                            }
                         }
                     }
 
-                    Surface(
-                        onClick = { onExtractToScraper(currentUrl) },
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primary,
-                        shadowElevation = 6.dp,
-                        modifier = Modifier.testTag("browser_extract_fab")
+                    // Automatic Chapter Detection Pill (appears automatically on novel intro/TOC pages!)
+                    AnimatedVisibility(
+                        visible = hasAutoDetectMatch && !isScraperBusy,
+                        enter = slideInVertically { it } + fadeIn(),
+                        exit = slideOutVertically { it } + fadeOut()
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        val s = scanResult
+                        if (s != null) {
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                                shadowElevation = 8.dp,
+                                tonalElevation = 4.dp,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("browser_auto_detect_banner")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (s.totalChapters > 0) "${s.totalChapters} chapters detected" else "Table of Contents found",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${s.totalSkipped} non-chapters filtered · tap to build EPUB",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Button(
+                                        onClick = { showAutoScrapeSheet = true },
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                        modifier = Modifier.testTag("browser_open_autoscrape_button")
+                                    ) {
+                                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Build EPUB", maxLines = 1)
+                                    }
+                                    IconButton(onClick = { bannerDismissedForUrl = s.pageUrl }) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Dismiss banner", modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Subtle Floating Action Pills: Instant Reader Mode & Manual/Auto Extract
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Surface(
+                            onClick = {
+                                webViewRef?.evaluateJavascript("(document.body.innerText || '').slice(0, 25000);") { raw ->
+                                    val decoded = raw.orEmpty()
+                                        .removeSurrounding("\"")
+                                        .replace("\\n", "\n")
+                                        .replace("\\\"", "\"")
+                                    viewModel.savePageTextAsBook(pageTitle.ifBlank { "Web Chapter" }, currentUrl, decoded, onOpenBook)
+                                }
+                            },
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                            shadowElevation = 6.dp
                         ) {
-                            Icon(Icons.Rounded.Download, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(18.dp))
-                            Text("Extract", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.SemiBold)
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(Icons.Rounded.MenuBook, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                Text("Reader", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+
+                        Surface(
+                            onClick = {
+                                triggerRescan()
+                                if (scanResult != null && ((scanResult?.totalChapters ?: 0) >= 1 || !scanResult?.tocUrl.isNullOrBlank())) {
+                                    showAutoScrapeSheet = true
+                                } else {
+                                    onExtractToScraper(currentUrl)
+                                }
+                            },
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primary,
+                            shadowElevation = 6.dp,
+                            modifier = Modifier.testTag("browser_extract_fab")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(Icons.Rounded.Download, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(18.dp))
+                                Text("Scrape EPUB", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.SemiBold)
+                            }
                         }
                     }
                 }
             }
+        }
+    }
+
+    // Automatic Chapter Review & Compile EPUB Sheet
+    if (showAutoScrapeSheet && scanResult != null) {
+        ModalBottomSheet(
+            onDismissRequest = { showAutoScrapeSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = MaterialTheme.colorScheme.surface
+        ) {
+            AutoScrapeSheetContent(
+                scan = scanResult!!,
+                isBusy = isScraperBusy,
+                progressText = scraperProgressText,
+                onStartCompile = { title, author, selectedLinks, tocUrl, firstChapterUrl ->
+                    viewModel.autoScrapeFromBrowser(
+                        sourceUrl = scanResult!!.pageUrl,
+                        title = title,
+                        author = author,
+                        chapterLinks = selectedLinks,
+                        tocUrl = tocUrl,
+                        firstChapterUrl = firstChapterUrl,
+                        onComplete = { bookId ->
+                            showAutoScrapeSheet = false
+                            onOpenBook(bookId)
+                        }
+                    )
+                },
+                onCancel = { viewModel.cancelActiveScrape() },
+                onOpenToc = { tocUrl ->
+                    showAutoScrapeSheet = false
+                    navigateTo(tocUrl)
+                }
+            )
         }
     }
 
@@ -375,9 +592,9 @@ fun BrowserScreen(
                 if (matchedProfile != null) {
                     Text("Matched profile: ${matchedProfile.displayName} (${matchedProfile.bodySelector})", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     TextButton(onClick = {
-                        currentUrl = ""; urlInput = ""; showMenuSheet = false
+                        currentUrl = ""; urlInput = ""; scanResult = null; showMenuSheet = false
                     }) {
                         Icon(Icons.Rounded.Home, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp)); Text("Home")
@@ -399,11 +616,26 @@ fun BrowserScreen(
                         Spacer(Modifier.width(4.dp)); Text("Picker")
                     }
                     TextButton(onClick = {
-                        translationBanner = "Auto-translate (${settings.targetTranslationLang}): powered by your configured API key in Studio → Stats & Sync."
+                        translationBanner = "Auto-translate (${settings.targetTranslationLang}): powered by your configured API key in Studio → Settings & Stats."
                         showMenuSheet = false
                     }) {
                         Icon(Icons.Rounded.Translate, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp)); Text("Translate")
+                    }
+                }
+                if (currentUrl.isNotBlank()) {
+                    Button(
+                        onClick = {
+                            triggerRescan()
+                            showMenuSheet = false
+                            viewModel.showToast("Scanning page for chapters…")
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Re-Scan Page for Chapters")
                     }
                 }
                 BrowserToggle("Ad, Popup & Redirect Blocker", settings.browserAdBlock) { c ->

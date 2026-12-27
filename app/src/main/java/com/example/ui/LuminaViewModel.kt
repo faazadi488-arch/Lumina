@@ -721,6 +721,138 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun cancelActiveScrape() {
+        activeScraperJob?.cancel()
+        activeScraperJob = null
+        _isScraperBusy.value = false
+        _scraperProgressText.value = ""
+        showToast("Download cancelled")
+    }
+
+    /**
+     * Automatically downloads the full text of every selected chapter link (following TOC or
+     * "Start Reading" / Next Chapter links if starting on an intro page), compiles all full
+     * chapters into one offline .epub file, saves it into the Library, and invokes [onComplete].
+     */
+    fun autoScrapeFromBrowser(
+        sourceUrl: String,
+        title: String,
+        author: String,
+        chapterLinks: List<Pair<String, String>>,
+        tocUrl: String? = null,
+        firstChapterUrl: String? = null,
+        maxFallbackChapters: Int = 50,
+        onComplete: (Long) -> Unit = {},
+    ) {
+        if (sourceUrl.isBlank()) return
+        activeScraperJob?.cancel()
+        activeScraperJob = viewModelScope.launch {
+            _isScraperBusy.value = true
+            val countEstimate = chapterLinks.size.coerceAtLeast(1)
+            val finalTitle = title.trim().ifBlank { "Web Novel" }
+            val finalAuthor = author.trim().ifBlank { "Web Novel" }
+            _scraperProgressText.value = "Starting download ($countEstimate chapters)…"
+
+            val jobId = repository.upsertScraperJob(
+                ScraperJobEntity(
+                    title = finalTitle,
+                    author = finalAuthor,
+                    sourceUrl = sourceUrl.trim(),
+                    startChapter = 1,
+                    endChapter = countEstimate,
+                    status = "RUNNING",
+                    cookiesHeader = sharedCookies,
+                    userAgent = sharedUserAgent,
+                    wifiOnly = false
+                )
+            )
+
+            val res = WebNovelScraper.scrapeDetectedChapters(
+                sourceUrl = sourceUrl.trim(),
+                chapterLinks = chapterLinks,
+                tocUrl = tocUrl,
+                firstChapterUrl = firstChapterUrl,
+                maxFallbackChapters = maxFallbackChapters,
+                cookies = sharedCookies,
+                userAgent = sharedUserAgent
+            ) { done, total, currentTitle ->
+                _scraperProgressText.value = "[$done/$total] $currentTitle"
+            }
+
+            res.onSuccess { chapters ->
+                val cleanChapters = chapters.filter { it.content.isNotBlank() }
+                if (cleanChapters.isEmpty()) {
+                    _scraperProgressText.value = ""
+                    _isScraperBusy.value = false
+                    showToast("No readable chapter text found on those links")
+                    return@onSuccess
+                }
+                _scraperProgressText.value = "Compiling ${cleanChapters.size} chapters into EPUB…"
+                val cover = EpubEngine.generateMinimalistCover(getApplication(), finalTitle, finalAuthor)
+                val book = BookEntity(
+                    title = finalTitle,
+                    author = finalAuthor,
+                    tags = "Web Novel, EPUB",
+                    collectionName = "Web Novels",
+                    sourceUrl = sourceUrl.trim(),
+                    lastDownloadedChapter = cleanChapters.size,
+                    totalChapters = cleanChapters.size,
+                    wordCount = cleanChapters.sumOf { it.wordCount },
+                    coverPath = cover,
+                    contentHash = EpubEngine.computeSha256(finalTitle + "|" + cleanChapters.firstOrNull()?.content.orEmpty())
+                )
+                val epubRes = EpubEngine.writeEpubFile(getApplication(), book, cleanChapters)
+                val epubPath = epubRes.getOrNull()?.absolutePath.orEmpty()
+                val (bookId, _) = repository.saveBookWithChapters(
+                    book.copy(filePath = epubPath),
+                    cleanChapters,
+                    skipIfDuplicateHash = false
+                )
+                repository.updateScraperJob(
+                    ScraperJobEntity(
+                        id = jobId,
+                        title = finalTitle,
+                        author = finalAuthor,
+                        sourceUrl = sourceUrl.trim(),
+                        startChapter = 1,
+                        endChapter = cleanChapters.size,
+                        lastCompletedChapter = cleanChapters.size,
+                        totalDetected = cleanChapters.size,
+                        status = "COMPLETED",
+                        targetBookId = bookId,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                _scraperProgressText.value = ""
+                _isScraperBusy.value = false
+                showToast("Compiled \"${finalTitle}\" (${cleanChapters.size} full chapters) to EPUB!")
+                onComplete(bookId)
+            }.onFailure { err ->
+                repository.updateScraperJob(
+                    ScraperJobEntity(
+                        id = jobId,
+                        title = finalTitle,
+                        sourceUrl = sourceUrl.trim(),
+                        startChapter = 1,
+                        endChapter = countEstimate,
+                        status = "FAILED",
+                        lastError = err.localizedMessage.orEmpty(),
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                _scraperProgressText.value = ""
+                _isScraperBusy.value = false
+                showToast("Scrape failed: ${err.localizedMessage}")
+            }
+        }
+    }
+
+    fun markOnboardingSeen() {
+        viewModelScope.launch {
+            settingsStore.update { it.copy(hasSeenOnboarding = true) }
+        }
+    }
+
     fun checkNovelUpdates(book: BookEntity) {
         if (book.sourceUrl.isBlank()) {
             showToast("No source URL saved for this book")

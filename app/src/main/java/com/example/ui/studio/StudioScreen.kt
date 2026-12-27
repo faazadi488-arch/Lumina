@@ -36,7 +36,9 @@ import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.Gesture
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -83,6 +85,7 @@ import com.example.data.ScraperJobEntity
 import com.example.data.SiteProfileEntity
 import com.example.data.VocabEntity
 import com.example.engine.ScraperPreview
+import com.example.engine.SiteAdapterEngine
 import com.example.engine.SiteProfileCatalog
 import com.example.ui.LuminaViewModel
 import com.example.ui.theme.AppAppearance
@@ -102,9 +105,10 @@ fun StudioScreen(
     scraperProgressText: String,
     settings: ReaderSettings,
     viewModel: LuminaViewModel,
+    onOpenGuide: () -> Unit,
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
-    val tabs = listOf("Convert & Tools", "Web Scraper", "Audio & Vocab", "Stats & Sync")
+    val tabs = listOf("Convert & Tools", "Web Scraper", "Audio & Vocab", "Settings & Stats")
 
     // Pick up URL sent from Library clipboard or Browser "Extract" button
     var urlField by remember { mutableStateOf("") }
@@ -169,7 +173,7 @@ fun StudioScreen(
                     viewModel = viewModel
                 )
                 2 -> AudioAndVocabTab(rules, vocab, viewModel)
-                3 -> StatsAndSyncTab(stats, settings, viewModel)
+                3 -> StatsAndSyncTab(stats, settings, viewModel, onOpenGuide)
             }
             Spacer(Modifier.height(24.dp))
         }
@@ -324,11 +328,22 @@ private fun WebScraperTab(
             modifier = Modifier.fillMaxWidth()
         )
         if (matched != null) {
-            Text(
-                "Matched profile: ${matched.displayName} (${matched.bodySelector})",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.primary
-            )
+            val adapterInfo = remember(initialUrl, profiles) { SiteAdapterEngine.resolveAdapter(initialUrl, profiles) }
+            Surface(color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f), shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    Text(
+                        "Dedicated Adapter: ${adapterInfo.strategy.label}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        "${matched.displayName} · ${adapterInfo.strategy.summary}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                    )
+                }
+            }
         }
         OutlinedTextField(
             value = mirrorUrl,
@@ -402,15 +417,19 @@ private fun WebScraperTab(
         }
         if (showProfiles) {
             SiteProfileCatalog.allProfiles.forEach { p ->
-                Row(
+                val adapter = remember(p.domain) { SiteAdapterEngine.resolveAdapter("https://${p.domain}") }
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(vertical = 4.dp)
                 ) {
-                    Text(p.displayName, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                    Text(p.domain, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(p.displayName, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                        Text(adapter.strategy.label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                    Text("${p.domain} · ${p.bodySelector}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
             }
         }
     }
@@ -536,6 +555,7 @@ private fun StatsAndSyncTab(
     stats: List<ReadingStatEntity>,
     settings: ReaderSettings,
     viewModel: LuminaViewModel,
+    onOpenGuide: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -552,6 +572,52 @@ private fun StatsAndSyncTab(
     var baseUrlDraft by remember(settings.aiBaseUrl) { mutableStateOf(settings.aiBaseUrl) }
     var showKey by remember { mutableStateOf(false) }
     val activePreset = AiProviderPreset.fromId(settings.aiProvider)
+
+    // Always-accessible Help Guide & Hand Gestures Card
+    StudioCard(title = "App Guide & Hand Gestures") {
+        Text(
+            "Re-open the walkthrough anytime to review reader gestures, the collapsible Read Aloud mini-menu, and automatic novel-to-EPUB scraping.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable {
+                    viewModel.updateSettings { it.copy(gesturesEnabled = !it.gesturesEnabled) }
+                },
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Rounded.Gesture, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(8.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Enable Hand Gestures", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    "Swipe page/chapter, pinch text size, edge dim & brightness, 2-finger play/pause",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = settings.gesturesEnabled,
+                onCheckedChange = { c ->
+                    viewModel.updateSettings { it.copy(gesturesEnabled = c) }
+                },
+                modifier = Modifier.testTag("settings_gestures_switch")
+            )
+        }
+        Button(
+            onClick = onOpenGuide,
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("settings_open_guide_button")
+        ) {
+            Icon(Icons.AutoMirrored.Rounded.HelpOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Open App Guide")
+        }
+    }
 
     // App-wide Appearance (Dark / Grey / Light)
     StudioCard(title = "App Appearance") {

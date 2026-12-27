@@ -1,5 +1,8 @@
 package com.example.ui.reader
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
@@ -14,6 +17,9 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.scrollBy
@@ -73,6 +79,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -84,12 +91,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.AmbientSoundType
 import com.example.data.HighlightEntity
 import com.example.data.ReadingMode
 import com.example.ui.LuminaViewModel
@@ -99,6 +108,7 @@ import com.example.ui.theme.ReaderThemePreset
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 private enum class ReaderSheet { NONE, CHAPTERS, DISPLAY, AUDIO, TOOLS }
 
@@ -142,10 +152,76 @@ fun ReaderScreen(
     var selectedParagraphForAction by remember { mutableStateOf<Pair<Int, String>?>(null) }
     var pageIndex by remember(chapter?.id) { mutableIntStateOf(0) }
 
+    // Collapsible floating TTS mini-menu state (auto-opens when TTS begins speaking!)
+    var ttsMenuActive by remember { mutableStateOf(false) }
+    var ttsMenuCollapsed by remember { mutableStateOf(false) }
+    var wasTtsPlaying by remember { mutableStateOf(false) }
+    LaunchedEffect(ttsState.isPlaying) {
+        if (ttsState.isPlaying && !wasTtsPlaying) {
+            ttsMenuActive = true
+            ttsMenuCollapsed = false
+        }
+        wasTtsPlaying = ttsState.isPlaying
+    }
+
+    // Gesture feedback HUD pill state
+    var gestureHudText by remember { mutableStateOf("") }
+    var gestureHudToken by remember { mutableIntStateOf(0) }
+    fun flashHud(msg: String) {
+        gestureHudText = msg
+        gestureHudToken++
+    }
+    LaunchedEffect(gestureHudToken) {
+        if (gestureHudToken > 0) {
+            delay(1150L)
+            gestureHudText = ""
+        }
+    }
+
+    // Screen brightness state for right-edge vertical swipe gesture
+    val activity = remember(context) { context.findActivity() }
+    var screenBrightness by remember {
+        val current = activity?.window?.attributes?.screenBrightness ?: -1f
+        mutableFloatStateOf(if (current in 0.05f..1f) current else 0.65f)
+    }
+
+    val density = LocalDensity.current
+    val swipeChapterThresholdPx = with(density) { 100.dp.toPx() }
+
     val listState = rememberLazyListState()
     val isPaginated = settings.readingMode != ReadingMode.CONTINUOUS_SCROLL
     val paragraphsPerPage = 6
     val totalPages = ((paragraphs.size + paragraphsPerPage - 1) / paragraphsPerPage).coerceAtLeast(1)
+
+    fun turnPageOrChapter(forward: Boolean) {
+        if (isPaginated) {
+            if (forward) {
+                if (pageIndex < totalPages - 1) {
+                    pageIndex++
+                    viewModel.recordPageTurn()
+                } else if (readerState.currentChapterIndex + 1 < readerState.chapters.size) {
+                    viewModel.selectChapter(readerState.currentChapterIndex + 1)
+                    flashHud("Next chapter")
+                }
+            } else {
+                if (pageIndex > 0) {
+                    pageIndex--
+                    viewModel.recordPageTurn()
+                } else if (readerState.currentChapterIndex > 0) {
+                    viewModel.selectChapter(readerState.currentChapterIndex - 1)
+                    flashHud("Previous chapter")
+                }
+            }
+        } else {
+            if (forward && readerState.currentChapterIndex + 1 < readerState.chapters.size) {
+                viewModel.selectChapter(readerState.currentChapterIndex + 1)
+                flashHud("Next chapter")
+            } else if (!forward && readerState.currentChapterIndex > 0) {
+                viewModel.selectChapter(readerState.currentChapterIndex - 1)
+                flashHud("Previous chapter")
+            }
+        }
+    }
 
     // Listen to hardware volume keys inside Reader
     LaunchedEffect(volumeEventFlow, settings.volumeKeysAction, isPaginated) {
@@ -204,6 +280,58 @@ fun ReaderScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(theme.background)
+            // Multi-touch hand gestures (pinch to resize text, 2-finger tap for Play/Pause, swipe left/right for page/chapter)
+            .pointerInput(settings.gesturesEnabled, isPaginated, pageIndex, totalPages, readerState.currentChapterIndex, readerState.chapters.size) {
+                if (!settings.gesturesEnabled) return@pointerInput
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    var totalDx = 0f
+                    var totalDy = 0f
+                    var maxPointers = 1
+                    var pinched = false
+                    var movedSignificantly = false
+                    var accumZoom = 1f
+                    val startFont = settings.fontSizeSp
+
+                    do {
+                        val event = awaitPointerEvent()
+                        val pressedCount = event.changes.count { it.pressed }
+                        if (pressedCount > maxPointers) maxPointers = pressedCount
+
+                        if (pressedCount >= 2) {
+                            val zoom = event.calculateZoom()
+                            if (abs(zoom - 1f) > 0.015f) {
+                                pinched = true
+                                movedSignificantly = true
+                                accumZoom *= zoom
+                                val nextSize = (startFont * accumZoom).coerceIn(13f, 28f)
+                                viewModel.updateSettings { it.copy(fontSizeSp = nextSize) }
+                                flashHud("Text size ${nextSize.toInt()} sp")
+                            }
+                        } else if (pressedCount == 1 && !pinched) {
+                            val change = event.changes.first()
+                            val dx = change.position.x - change.previousPosition.x
+                            val dy = change.position.y - change.previousPosition.y
+                            totalDx += dx
+                            totalDy += dy
+                            if (abs(totalDx) > 20f || abs(totalDy) > 20f) movedSignificantly = true
+                        }
+                    } while (event.changes.any { it.pressed })
+
+                    if (maxPointers >= 2 && !pinched && !movedSignificantly) {
+                        // Clean two-finger tap -> toggle Play/Pause TTS
+                        val nextPlaying = !ttsState.isPlaying
+                        viewModel.ttsEngine.togglePlayPause()
+                        flashHud(if (nextPlaying) "Audio playing" else "Audio paused")
+                    } else if (maxPointers == 1 && !pinched) {
+                        val startsAwayFromEdges = down.position.x > 64f && down.position.x < size.width - 64f
+                        val dominantHorizontal = abs(totalDx) > swipeChapterThresholdPx && abs(totalDx) > abs(totalDy) * 1.65f
+                        if (startsAwayFromEdges && dominantHorizontal) {
+                            turnPageOrChapter(forward = totalDx < 0f)
+                        }
+                    }
+                }
+            }
     ) {
         val isDualPage = settings.dualPageLandscape && maxWidth >= 680.dp && isPaginated
 
@@ -247,23 +375,22 @@ fun ReaderScreen(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
-                            .pointerInput(pageIndex, totalPages) {
-                                detectTapGestures { offset ->
-                                    val third = size.width / 3f
-                                    when {
-                                        offset.x < third -> if (pageIndex > 0) {
-                                            pageIndex--
-                                            viewModel.recordPageTurn()
+                            .pointerInput(pageIndex, totalPages, settings.gesturesEnabled) {
+                                detectTapGestures(
+                                    onDoubleTap = {
+                                        val sample = paragraphs.getOrNull(pageIndex * paragraphsPerPage).orEmpty().take(90)
+                                        viewModel.addHighlight(pageIndex * paragraphsPerPage, sample, "", 0, isBookmark = true)
+                                        flashHud("Page bookmarked")
+                                    },
+                                    onTap = { offset ->
+                                        val third = size.width / 3f
+                                        when {
+                                            offset.x < third -> turnPageOrChapter(forward = false)
+                                            offset.x > third * 2 -> turnPageOrChapter(forward = true)
+                                            else -> showChrome = !showChrome
                                         }
-                                        offset.x > third * 2 -> if (pageIndex < totalPages - 1) {
-                                            pageIndex++
-                                            viewModel.recordPageTurn()
-                                        } else if (readerState.currentChapterIndex + 1 < readerState.chapters.size) {
-                                            viewModel.selectChapter(readerState.currentChapterIndex + 1)
-                                        }
-                                        else -> showChrome = !showChrome
                                     }
-                                }
+                                )
                             },
                         verticalArrangement = Arrangement.spacedBy(if (settings.webNovelSpacing) 14.dp else 6.dp)
                     ) {
@@ -471,20 +598,66 @@ fun ReaderScreen(
         }
 
         // Left-edge vertical swipe dimmer gesture strip
-        Box(
-            modifier = Modifier
-                .width(24.dp)
-                .fillMaxHeight(0.7f)
-                .align(Alignment.CenterStart)
-                .pointerInput(Unit) {
-                    detectVerticalDragGestures { _, dragAmount ->
-                        val delta = (dragAmount / 800f)
-                        viewModel.updateSettings {
-                            it.copy(warmDimFilter = (it.warmDimFilter + delta).coerceIn(0f, 0.65f))
+        if (settings.gesturesEnabled) {
+            Box(
+                modifier = Modifier
+                    .width(24.dp)
+                    .fillMaxHeight(0.72f)
+                    .align(Alignment.CenterStart)
+                    .pointerInput(Unit) {
+                        detectVerticalDragGestures { _, dragAmount ->
+                            val delta = (dragAmount / 800f)
+                            val next = (settings.warmDimFilter + delta).coerceIn(0f, 0.65f)
+                            viewModel.updateSettings { it.copy(warmDimFilter = next) }
+                            flashHud("Warm dimmer ${(next * 100).toInt()}%")
                         }
                     }
-                }
-        )
+            )
+            // Right-edge vertical swipe screen brightness gesture strip
+            Box(
+                modifier = Modifier
+                    .width(24.dp)
+                    .fillMaxHeight(0.72f)
+                    .align(Alignment.CenterEnd)
+                    .pointerInput(Unit) {
+                        detectVerticalDragGestures { _, dragAmount ->
+                            val next = (screenBrightness - dragAmount / 700f).coerceIn(0.08f, 1.0f)
+                            screenBrightness = next
+                            activity?.window?.let { win ->
+                                val lp = win.attributes
+                                lp.screenBrightness = next
+                                win.attributes = lp
+                            }
+                            flashHud("Brightness ${(next * 100).toInt()}%")
+                        }
+                    }
+            )
+        }
+
+        // Subtle Gesture Feedback HUD Pill
+        AnimatedVisibility(
+            visible = gestureHudText.isNotBlank(),
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 56.dp)
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = theme.surface.copy(alpha = 0.94f),
+                shadowElevation = 6.dp
+            ) {
+                Text(
+                    text = gestureHudText,
+                    color = theme.accent,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                )
+            }
+        }
 
         // Dynamic Sticky Chapter-Title Header (subtle, always legible)
         Row(
@@ -557,6 +730,35 @@ fun ReaderScreen(
                 }
             }
         }
+
+        // Floating Collapsible TTS Mini-Menu (auto-opens when TTS starts; hideable to pill & summonable anytime)
+        FloatingTtsMiniMenu(
+            visible = ttsMenuActive && !dimLocked,
+            collapsed = ttsMenuCollapsed,
+            ttsState = ttsState,
+            totalParagraphs = paragraphs.size,
+            settings = settings,
+            theme = theme,
+            onCollapse = { ttsMenuCollapsed = true },
+            onExpand = { ttsMenuCollapsed = false },
+            onDismissCompletely = {
+                viewModel.ttsEngine.pause()
+                ttsMenuActive = false
+                ttsMenuCollapsed = false
+            },
+            onPlayPause = { viewModel.ttsEngine.togglePlayPause() },
+            onPrev = { viewModel.ttsEngine.skipPrev() },
+            onNext = { viewModel.ttsEngine.skipNext() },
+            onSpeedChange = { spd -> viewModel.updateSettings { it.copy(ttsSpeed = spd) } },
+            onSleepTimer = { mins -> viewModel.ttsEngine.startSleepTimer(mins) },
+            onCycleAmbient = { next -> viewModel.setAmbientSound(next, settings.ambientVolume) },
+            onToggleGlow = { viewModel.updateSettings { it.copy(ttsGlowEnabled = !it.ttsGlowEnabled) } },
+            onOpenFullAudioStudio = { activeSheet = ReaderSheet.AUDIO },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = if (showChrome) 80.dp else 8.dp)
+        )
 
         // Sleek One-Handed Bottom Control Dock (TTS Play/Pause front and center!)
         AnimatedVisibility(
@@ -910,4 +1112,10 @@ private fun ReaderParagraphBlock(
             }
         }
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

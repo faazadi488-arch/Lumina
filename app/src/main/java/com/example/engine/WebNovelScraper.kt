@@ -6,8 +6,10 @@ import com.example.data.SiteProfileEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.nio.charset.Charset
 import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
@@ -20,6 +22,8 @@ data class ScraperPreview(
     val chapterLinks: List<Pair<String, String>>, // title to url
     val repairedIssues: Int,
     val usedMirror: Boolean = false,
+    val adapterLabel: String = "",
+    val adapterSummary: String = "",
 )
 
 object WebNovelScraper {
@@ -128,7 +132,8 @@ object WebNovelScraper {
                     if (!resp.isSuccessful) {
                         return@withContext Result.failure(Exception("HTTP ${resp.code}: ${resp.message}"))
                     }
-                    val body = resp.body?.string() ?: return@withContext Result.failure(Exception("Empty page body"))
+                    val bytes = resp.body?.bytes() ?: return@withContext Result.failure(Exception("Empty page body"))
+                    val body = decodeHtmlBytes(bytes, resp.header("Content-Type"), url)
                     return@withContext Result.success(body)
                 }
             } catch (e: Exception) {
@@ -143,6 +148,40 @@ object WebNovelScraper {
         Result.failure(Exception("Rate limited (HTTP 429) after $maxRetries retries"))
     }
 
+    private suspend fun fetchPostFormWithBackoff(
+        url: String,
+        formParams: Map<String, String>,
+        cookies: String = "",
+        userAgent: String = "",
+    ): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val formBuilder = FormBody.Builder()
+            formParams.forEach { (k, v) -> formBuilder.add(k, v) }
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .post(formBuilder.build())
+                .header("User-Agent", userAgent.ifBlank {
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+                })
+                .header("X-Requested-With", "XMLHttpRequest")
+            if (cookies.isNotBlank()) reqBuilder.header("Cookie", cookies)
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                if (resp.isSuccessful) resp.body?.string() else null
+            }
+        }.getOrNull()
+    }
+
+    private fun decodeHtmlBytes(bytes: ByteArray, contentType: String?, url: String): String {
+        val headerLower = contentType.orEmpty().lowercase()
+        val isChineseLegacy = url.contains("jjwxc.net", ignoreCase = true) ||
+            headerLower.contains("gbk") || headerLower.contains("gb2312") || headerLower.contains("gb18030")
+        return if (isChineseLegacy) {
+            runCatching { String(bytes, Charset.forName("GB18030")) }.getOrElse { String(bytes, Charsets.UTF_8) }
+        } else {
+            String(bytes, Charsets.UTF_8)
+        }
+    }
+
     suspend fun previewUrl(
         url: String,
         mirrorUrl: String = "",
@@ -151,38 +190,53 @@ object WebNovelScraper {
         userAgent: String = "",
     ): Result<ScraperPreview> {
         val resolvedProfile = profile ?: SiteProfileCatalog.findBestProfile(url)
+        val adapter = SiteAdapterEngine.resolveAdapter(url, listOfNotNull(resolvedProfile))
+        val effectiveUa = if (adapter.forceDesktopUa) {
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+        } else userAgent
+        val targetUrl = SiteAdapterEngine.prepareChapterUrl(url, adapter)
+
         var usedMirror = false
-        var htmlResult = fetchWithBackoff(url, cookies, userAgent)
+        var htmlResult = fetchWithBackoff(targetUrl, cookies, effectiveUa)
         if (htmlResult.isFailure && mirrorUrl.isNotBlank()) {
             usedMirror = true
-            htmlResult = fetchWithBackoff(mirrorUrl, cookies, userAgent)
+            htmlResult = fetchWithBackoff(mirrorUrl, cookies, effectiveUa)
         }
-        return htmlResult.map { rawHtml ->
-            val (sanitized, issues) = EpubEngine.sanitizeHtml(rawHtml)
-            val title = extractBySelectorList(sanitized, resolvedProfile?.titleSelector.orEmpty())
-                ?: Regex("""<h1[^>]*>([\s\S]*?)</h1>""", RegexOption.IGNORE_CASE)
-                    .find(sanitized)?.groupValues?.get(1)
-                ?: Regex("""<title[^>]*>([\s\S]*?)</title>""", RegexOption.IGNORE_CASE)
-                    .find(sanitized)?.groupValues?.get(1)
-                ?: "Web Novel"
-            val cleanTitle = Html.fromHtml(title, Html.FROM_HTML_MODE_LEGACY).toString().trim().take(90)
+        if (htmlResult.isFailure) return Result.failure(htmlResult.exceptionOrNull()!!)
 
-            val author = extractBySelectorList(sanitized, resolvedProfile?.authorSelector.orEmpty())
+        val rawHtml = htmlResult.getOrThrow()
+        val (sanitized, issues) = EpubEngine.sanitizeHtml(rawHtml)
+        val title = extractBySelectorList(sanitized, resolvedProfile?.titleSelector.orEmpty())
+            ?: Regex("""<h1[^>]*>([\s\S]*?)</h1>""", RegexOption.IGNORE_CASE)
+                .find(sanitized)?.groupValues?.get(1)
+            ?: Regex("""<title[^>]*>([\s\S]*?)</title>""", RegexOption.IGNORE_CASE)
+                .find(sanitized)?.groupValues?.get(1)
+            ?: "Web Novel"
+        val cleanTitle = Html.fromHtml(title, Html.FROM_HTML_MODE_LEGACY).toString().trim().take(90)
+
+        val author = extractBySelectorList(sanitized, resolvedProfile?.authorSelector.orEmpty())
+            ?.let { Html.fromHtml(it, Html.FROM_HTML_MODE_LEGACY).toString().trim() }
+            ?.takeIf { it.isNotBlank() && it.length < 60 }
+            ?: Regex("""class=["'][^"']*author[^"']*["'][^>]*>([\s\S]*?)</""", RegexOption.IGNORE_CASE)
+                .find(sanitized)?.groupValues?.get(1)
                 ?.let { Html.fromHtml(it, Html.FROM_HTML_MODE_LEGACY).toString().trim() }
                 ?.takeIf { it.isNotBlank() && it.length < 60 }
-                ?: Regex("""class=["'][^"']*author[^"']*["'][^>]*>([\s\S]*?)</""", RegexOption.IGNORE_CASE)
-                    .find(sanitized)?.groupValues?.get(1)
-                    ?.let { Html.fromHtml(it, Html.FROM_HTML_MODE_LEGACY).toString().trim() }
-                    ?.takeIf { it.isNotBlank() && it.length < 60 }
-                ?: "Web Novel"
+            ?: "Web Novel"
 
-            val targetedBodyHtml = extractBySelectorList(sanitized, resolvedProfile?.bodySelector.orEmpty()) ?: sanitized
-            val (cleanBody, _) = EpubEngine.htmlToCleanParagraphs(targetedBodyHtml)
-            val excerpt = cleanBody.take(520)
+        val extracted = SiteAdapterEngine.extractChapter(targetUrl, sanitized, cleanTitle, adapter)
+        val excerpt = extracted.content.take(520)
 
-            val chapterLinks = extractChapterLinks(url, sanitized)
-            val nextUrl = extractNextLink(url, sanitized)
+        // Use the dedicated per-site chapter discovery adapter (AJAX, threadmarks, dropdown, navigate, etc.)
+        val chapterLinks = SiteAdapterEngine.discoverChapters(
+            sourceUrl = targetUrl,
+            initialHtml = sanitized,
+            adapter = adapter,
+            fetchGet = { u -> fetchWithBackoff(SiteAdapterEngine.prepareChapterUrl(u, adapter), cookies, effectiveUa).getOrNull() },
+            fetchPostForm = { u, form -> fetchPostFormWithBackoff(u, form, cookies, effectiveUa) }
+        )
+        val nextUrl = extractNextLink(url, sanitized)
 
+        return Result.success(
             ScraperPreview(
                 title = cleanTitle.ifBlank { "Web Novel" },
                 author = author,
@@ -191,9 +245,11 @@ object WebNovelScraper {
                 nextUrl = nextUrl,
                 chapterLinks = chapterLinks,
                 repairedIssues = issues,
-                usedMirror = usedMirror
+                usedMirror = usedMirror,
+                adapterLabel = adapter.strategy.label,
+                adapterSummary = adapter.strategy.summary
             )
-        }
+        )
     }
 
     /**
@@ -244,33 +300,33 @@ object WebNovelScraper {
         val chapters = mutableListOf<ChapterEntity>()
         val seenTitles = mutableSetOf<String>()
 
-        val resolvedProfile = SiteProfileCatalog.findBestProfile(startUrl)
+        val adapter = SiteAdapterEngine.resolveAdapter(startUrl)
+        val effectiveUa = if (adapter.forceDesktopUa) {
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+        } else userAgent
+
         if (preview.chapterLinks.size >= 2) {
             val slice = preview.chapterLinks.drop((startChapter - 1).coerceAtLeast(0)).take(totalWanted)
-            slice.forEachIndexed { idx, (chTitle, chUrl) ->
+            slice.forEachIndexed { idx, (chTitle, rawChUrl) ->
+                val chUrl = SiteAdapterEngine.prepareChapterUrl(rawChUrl, adapter)
                 // Adaptive rate limiting with randomized jitter
                 if (idx > 0) delay(Random.nextLong(650L, 1450L))
-                val res = fetchWithBackoff(chUrl, cookies, userAgent)
+                val res = fetchWithBackoff(chUrl, cookies, effectiveUa)
                 val raw = res.getOrNull().orEmpty()
-                val extractedTitle = extractBySelectorList(raw, resolvedProfile?.titleSelector.orEmpty())
-                    ?.let { Html.fromHtml(it, Html.FROM_HTML_MODE_LEGACY).toString().trim() }
-                    ?.takeIf { it.isNotBlank() && it.length < 95 }
-                    ?: chTitle
-                val bodyHtml = extractBySelectorList(raw, resolvedProfile?.bodySelector.orEmpty()) ?: raw
-                val (clean, _) = EpubEngine.htmlToCleanParagraphs(bodyHtml)
-                val isDup = !seenTitles.add(extractedTitle.lowercase())
+                val extracted = SiteAdapterEngine.extractChapter(chUrl, raw, chTitle, adapter)
+                val isDup = !seenTitles.add(extracted.title.lowercase())
                 val chapter = ChapterEntity(
                     bookId = 0L,
                     chapterIndex = startChapter - 1 + idx,
-                    title = extractedTitle,
-                    content = clean.ifBlank { "Failed to download chapter from $chUrl" },
+                    title = extracted.title,
+                    content = extracted.content,
                     sourceUrl = chUrl,
-                    wordCount = clean.split(Regex("\\s+")).count { it.isNotBlank() },
-                    isBroken = res.isFailure || clean.length < 40,
+                    wordCount = extracted.wordCount,
+                    isBroken = res.isFailure || extracted.content.length < 40,
                     isDuplicate = isDup
                 )
                 chapters.add(chapter)
-                onProgress(idx + 1, slice.size, extractedTitle)
+                onProgress(idx + 1, slice.size, extracted.title)
             }
         } else {
             // Follow Next Chapter pagination sequentially
@@ -278,57 +334,141 @@ object WebNovelScraper {
             var count = 0
             while (next != null && count < totalWanted) {
                 if (count > 0) delay(Random.nextLong(650L, 1450L))
-                val currentUrl = next
-                val res = fetchWithBackoff(currentUrl, cookies, userAgent)
+                val currentUrl = SiteAdapterEngine.prepareChapterUrl(next, adapter)
+                val res = fetchWithBackoff(currentUrl, cookies, effectiveUa)
                 val raw = res.getOrNull().orEmpty()
-                val h1 = extractBySelectorList(raw, resolvedProfile?.titleSelector.orEmpty())
-                    ?.let { Html.fromHtml(it, Html.FROM_HTML_MODE_LEGACY).toString().trim() }
-                    ?.takeIf { it.isNotBlank() && it.length < 95 }
-                    ?: Regex("""<h1[^>]*>([\s\S]*?)</h1>""", RegexOption.IGNORE_CASE)
-                        .find(raw)?.groupValues?.get(1)
-                        ?.let { Html.fromHtml(it, Html.FROM_HTML_MODE_LEGACY).toString().trim() }
-                        ?.takeIf { it.isNotBlank() }
-                    ?: "Chapter ${startChapter + count}"
-                val bodyHtml = extractBySelectorList(raw, resolvedProfile?.bodySelector.orEmpty()) ?: raw
-                val (clean, _) = EpubEngine.htmlToCleanParagraphs(bodyHtml)
-                val isDup = !seenTitles.add(h1.lowercase())
+                val extracted = SiteAdapterEngine.extractChapter(currentUrl, raw, "Chapter ${startChapter + count}", adapter)
+                val isDup = !seenTitles.add(extracted.title.lowercase())
                 chapters.add(
                     ChapterEntity(
                         bookId = 0L,
                         chapterIndex = startChapter - 1 + count,
-                        title = h1,
-                        content = clean.ifBlank { "Failed to download chapter from $currentUrl" },
+                        title = extracted.title,
+                        content = extracted.content,
                         sourceUrl = currentUrl,
-                        wordCount = clean.split(Regex("\\s+")).count { it.isNotBlank() },
-                        isBroken = res.isFailure || clean.length < 40,
+                        wordCount = extracted.wordCount,
+                        isBroken = res.isFailure || extracted.content.length < 40,
                         isDuplicate = isDup
                     )
                 )
                 count++
-                onProgress(count, totalWanted, h1)
+                onProgress(count, totalWanted, extracted.title)
                 next = extractNextLink(currentUrl, raw)
             }
         }
         return Result.success(chapters)
     }
 
-    private fun extractChapterLinks(baseUrl: String, html: String): List<Pair<String, String>> {
-        val regex = Regex("""<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)</a>""", RegexOption.IGNORE_CASE)
-        val links = mutableListOf<Pair<String, String>>()
-        val seen = mutableSetOf<String>()
-        regex.findAll(html).forEach { m ->
-            val href = m.groupValues[1].trim()
-            val label = Html.fromHtml(m.groupValues[2], Html.FROM_HTML_MODE_LEGACY).toString().trim()
-            if ((href.contains("chapter", true) || href.contains("/ch-", true) || label.contains("chapter", true)) &&
-                label.length in 3..80
-            ) {
-                val absolute = resolveUrl(baseUrl, href)
-                if (absolute != null && seen.add(absolute)) {
-                    links.add(label to absolute)
+    /**
+     * Fetches the actual full text of every selected chapter link (never just links),
+     * cleans HTML, extracts real chapter titles & body prose, and returns ChapterEntity list
+     * ready to be compiled directly into a real offline .epub file.
+     */
+    suspend fun scrapeDetectedChapters(
+        sourceUrl: String,
+        chapterLinks: List<Pair<String, String>>,
+        tocUrl: String? = null,
+        firstChapterUrl: String? = null,
+        maxFallbackChapters: Int = 50,
+        cookies: String = "",
+        userAgent: String = "",
+        onProgress: (completed: Int, total: Int, currentTitle: String) -> Unit,
+    ): Result<List<ChapterEntity>> {
+        val adapter = SiteAdapterEngine.resolveAdapter(sourceUrl)
+        val effectiveUa = if (adapter.forceDesktopUa) {
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+        } else userAgent
+        var targetLinks = chapterLinks
+
+        // If user started on an intro page with fewer than 2 inline links, run the dedicated site adapter
+        if (targetLinks.size < 2) {
+            onProgress(0, 1, "Running ${adapter.strategy.label}…")
+            val entryUrl = tocUrl ?: sourceUrl
+            val entryRes = fetchWithBackoff(SiteAdapterEngine.prepareChapterUrl(entryUrl, adapter), cookies, effectiveUa)
+            val entryHtml = entryRes.getOrNull().orEmpty()
+            if (entryHtml.isNotBlank()) {
+                val (sanitizedEntry, _) = EpubEngine.sanitizeHtml(entryHtml)
+                val discovered = SiteAdapterEngine.discoverChapters(
+                    sourceUrl = entryUrl,
+                    initialHtml = sanitizedEntry,
+                    adapter = adapter,
+                    fetchGet = { u -> fetchWithBackoff(SiteAdapterEngine.prepareChapterUrl(u, adapter), cookies, effectiveUa).getOrNull() },
+                    fetchPostForm = { u, form -> fetchPostFormWithBackoff(u, form, cookies, effectiveUa) }
+                )
+                if (discovered.size >= 2) {
+                    targetLinks = discovered
                 }
             }
         }
-        return links
+
+        val chapters = mutableListOf<ChapterEntity>()
+        val seenTitles = mutableSetOf<String>()
+
+        if (targetLinks.isNotEmpty()) {
+            targetLinks.forEachIndexed { idx, (chTitle, rawChUrl) ->
+                val chUrl = SiteAdapterEngine.prepareChapterUrl(rawChUrl, adapter)
+                if (idx > 0) delay(Random.nextLong(550L, 1200L))
+                val res = fetchWithBackoff(chUrl, cookies, effectiveUa)
+                val raw = res.getOrNull().orEmpty()
+                val extracted = SiteAdapterEngine.extractChapter(chUrl, raw, chTitle, adapter)
+                val isDup = !seenTitles.add(extracted.title.lowercase())
+                chapters.add(
+                    ChapterEntity(
+                        bookId = 0L,
+                        chapterIndex = idx,
+                        title = extracted.title,
+                        content = extracted.content,
+                        sourceUrl = chUrl,
+                        wordCount = extracted.wordCount,
+                        isBroken = res.isFailure || extracted.content.length < 40,
+                        isDuplicate = isDup
+                    )
+                )
+                onProgress(idx + 1, targetLinks.size, extracted.title)
+            }
+            return Result.success(chapters)
+        }
+
+        // Fallback: follow "Start Reading" / first chapter link and chain Next Chapter links
+        var next: String? = firstChapterUrl ?: sourceUrl
+        val visited = mutableSetOf<String>()
+        var count = 0
+        while (next != null && count < maxFallbackChapters && visited.add(next.lowercase().trimEnd('/'))) {
+            if (count > 0) delay(Random.nextLong(550L, 1200L))
+            val currentUrl = SiteAdapterEngine.prepareChapterUrl(next, adapter)
+            val res = fetchWithBackoff(currentUrl, cookies, effectiveUa)
+            if (res.isFailure && count == 0) {
+                return Result.failure(res.exceptionOrNull()!!)
+            }
+            val raw = res.getOrNull().orEmpty()
+            val (sanitized, _) = EpubEngine.sanitizeHtml(raw)
+            val extracted = SiteAdapterEngine.extractChapter(currentUrl, sanitized, "Chapter ${count + 1}", adapter)
+            if (extracted.content.length >= 80 || count == 0) {
+                val isDup = !seenTitles.add(extracted.title.lowercase())
+                chapters.add(
+                    ChapterEntity(
+                        bookId = 0L,
+                        chapterIndex = chapters.size,
+                        title = extracted.title,
+                        content = extracted.content,
+                        sourceUrl = currentUrl,
+                        wordCount = extracted.wordCount,
+                        isBroken = res.isFailure || extracted.content.length < 40,
+                        isDuplicate = isDup
+                    )
+                )
+                onProgress(chapters.size, maxFallbackChapters, extracted.title)
+            }
+            count++
+            next = extractNextLink(currentUrl, sanitized)
+        }
+        return Result.success(chapters)
+    }
+
+    private fun extractChapterLinks(baseUrl: String, html: String): List<Pair<String, String>> {
+        val profile = SiteProfileCatalog.findBestProfile(baseUrl)
+        val scan = ChapterDetector.scanFromHtml(baseUrl, html, profile = profile)
+        return scan.chapterLinks.map { it.title to it.url }
     }
 
     private fun extractNextLink(baseUrl: String, html: String): String? {
@@ -337,13 +477,5 @@ object WebNovelScraper {
         return relNext?.groupValues?.get(1)?.let { resolveUrl(baseUrl, it) }
     }
 
-    private fun resolveUrl(base: String, href: String): String? {
-        if (href.startsWith("http://") || href.startsWith("https://")) return href
-        if (href.startsWith("#") || href.startsWith("javascript:")) return null
-        return try {
-            java.net.URI(base).resolve(href).toString()
-        } catch (_: Exception) {
-            null
-        }
-    }
+    private fun resolveUrl(base: String, href: String): String? = ChapterDetector.resolveUrl(base, href)
 }

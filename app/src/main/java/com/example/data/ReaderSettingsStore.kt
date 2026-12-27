@@ -93,6 +93,8 @@ data class ReaderSettings(
     val appLockBiometricsEnabled: Boolean = true,
     val appLockPasswordHash: String = "",
     val appLockSalt: String = "",
+    val hasSeenOnboarding: Boolean = false,
+    val gesturesEnabled: Boolean = true,
 )
 
 class ReaderSettingsStore(private val context: Context) {
@@ -143,6 +145,8 @@ class ReaderSettingsStore(private val context: Context) {
         val APP_LOCK_BIOMETRICS = booleanPreferencesKey("app_lock_biometrics")
         val APP_LOCK_HASH = stringPreferencesKey("app_lock_hash")
         val APP_LOCK_SALT = stringPreferencesKey("app_lock_salt")
+        val HAS_SEEN_ONBOARDING = booleanPreferencesKey("has_seen_onboarding")
+        val GESTURES_ENABLED = booleanPreferencesKey("gestures_enabled")
     }
 
     val settingsFlow: Flow<ReaderSettings> = context.luminaPrefs.data.map { p ->
@@ -193,6 +197,8 @@ class ReaderSettingsStore(private val context: Context) {
             appLockBiometricsEnabled = p[Keys.APP_LOCK_BIOMETRICS] ?: true,
             appLockPasswordHash = p[Keys.APP_LOCK_HASH] ?: "",
             appLockSalt = p[Keys.APP_LOCK_SALT] ?: "",
+            hasSeenOnboarding = p[Keys.HAS_SEEN_ONBOARDING] ?: false,
+            gesturesEnabled = p[Keys.GESTURES_ENABLED] ?: true,
         )
     }
 
@@ -245,6 +251,8 @@ class ReaderSettingsStore(private val context: Context) {
                 appLockBiometricsEnabled = p[Keys.APP_LOCK_BIOMETRICS] ?: true,
                 appLockPasswordHash = p[Keys.APP_LOCK_HASH] ?: "",
                 appLockSalt = p[Keys.APP_LOCK_SALT] ?: "",
+                hasSeenOnboarding = p[Keys.HAS_SEEN_ONBOARDING] ?: false,
+                gesturesEnabled = p[Keys.GESTURES_ENABLED] ?: true,
             )
             val next = transform(current)
             p[Keys.APP_APPEARANCE] = next.appAppearance
@@ -293,6 +301,8 @@ class ReaderSettingsStore(private val context: Context) {
             p[Keys.APP_LOCK_BIOMETRICS] = next.appLockBiometricsEnabled
             p[Keys.APP_LOCK_HASH] = next.appLockPasswordHash
             p[Keys.APP_LOCK_SALT] = next.appLockSalt
+            p[Keys.HAS_SEEN_ONBOARDING] = next.hasSeenOnboarding
+            p[Keys.GESTURES_ENABLED] = next.gesturesEnabled
         }
     }
 

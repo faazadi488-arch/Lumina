@@ -55,6 +55,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.ui.LuminaViewModel
 import com.example.ui.browser.BrowserScreen
+import com.example.ui.guide.AppGuideDialog
 import com.example.ui.library.LibraryScreen
 import com.example.ui.reader.ReaderScreen
 import com.example.ui.studio.StudioScreen
@@ -196,6 +197,19 @@ private fun LuminaApp(
     val scraperProgress by viewModel.scraperProgressText.collectAsStateWithLifecycle()
     val unlockedHidden by viewModel.unlockedHiddenShelf.collectAsStateWithLifecycle()
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
+    val loadedSettings by viewModel.settingsStore.settingsFlow.collectAsStateWithLifecycle(initialValue = null)
+    var showGuideDialog by remember { mutableStateOf(false) }
+    var checkedFirstRun by remember { mutableStateOf(false) }
+
+    LaunchedEffect(loadedSettings) {
+        val s = loadedSettings ?: return@LaunchedEffect
+        if (!checkedFirstRun) {
+            checkedFirstRun = true
+            if (!s.hasSeenOnboarding) {
+                showGuideDialog = true
+            }
+        }
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(toastMessage) {
@@ -290,13 +304,17 @@ private fun LuminaApp(
                                     navController.navigate("studio") {
                                         launchSingleTop = true
                                     }
-                                }
+                                },
+                                onOpenGuide = { showGuideDialog = true }
                             )
                         }
                         composable("browser") {
                             BrowserScreen(
                                 bookmarks = bookmarks,
+                                siteProfiles = siteProfiles,
                                 settings = settings,
+                                isScraperBusy = isScraperBusy,
+                                scraperProgressText = scraperProgress,
                                 viewModel = viewModel,
                                 onExtractToScraper = { url ->
                                     viewModel.queueUrlForScraper(url)
@@ -317,7 +335,8 @@ private fun LuminaApp(
                                 isScraperBusy = isScraperBusy,
                                 scraperProgressText = scraperProgress,
                                 settings = settings,
-                                viewModel = viewModel
+                                viewModel = viewModel,
+                                onOpenGuide = { showGuideDialog = true }
                             )
                         }
                         composable(
@@ -339,5 +358,18 @@ private fun LuminaApp(
                 }
             }
         }
+    }
+
+    if (showGuideDialog) {
+        val isFirstRun = loadedSettings?.hasSeenOnboarding == false
+        AppGuideDialog(
+            currentAppearance = settings.appAppearance,
+            isFirstRun = isFirstRun,
+            onSelectAppearance = { modeId -> viewModel.updateSettings { it.copy(appAppearance = modeId) } },
+            onDismiss = {
+                showGuideDialog = false
+                if (isFirstRun) viewModel.markOnboardingSeen()
+            }
+        )
     }
 }

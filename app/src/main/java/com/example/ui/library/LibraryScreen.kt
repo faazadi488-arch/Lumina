@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.LightMode
@@ -102,6 +103,7 @@ fun LibraryScreen(
     viewModel: LuminaViewModel,
     onOpenBook: (Long) -> Unit,
     onOpenUrlInScraper: (String) -> Unit,
+    onOpenGuide: () -> Unit,
 ) {
     val context = LocalContext.current
     var searchQuery by remember { mutableStateOf("") }
@@ -215,6 +217,17 @@ fun LibraryScreen(
                     }
                     Text("${streakDays}d", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurface)
                 }
+            }
+            // Always-accessible App Guide & Gestures button
+            IconButton(
+                onClick = onOpenGuide,
+                modifier = Modifier.testTag("library_guide_button")
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.HelpOutline,
+                    contentDescription = "Open app guide",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
             // One-tap Dark / Grey / Light appearance toggle across entire app
             IconButton(

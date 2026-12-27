@@ -196,6 +196,9 @@ fun DisplaySettingsSheetContent(
         SettingToggleRow("Dual-Page Landscape", "Two side-by-side pages on wide screens", settings.dualPageLandscape) { c ->
             onUpdate { it.copy(dualPageLandscape = c) }
         }
+        SettingToggleRow("Hand Gestures", "Swipe page/chapter, pinch font size, edge dim & brightness, 2-finger play/pause", settings.gesturesEnabled) { c ->
+            onUpdate { it.copy(gesturesEnabled = c) }
+        }
 
         Spacer(Modifier.height(24.dp))
     }
@@ -519,7 +522,7 @@ fun ReaderToolsSheetContent(
             2 -> {
                 Surface(color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f), shape = RoundedCornerShape(12.dp)) {
                     Text(
-                        aiNotice.ifBlank { "Add any API key (OpenAI, Groq, Gemini, Claude, OpenRouter, or custom) in Studio → Stats & Sync." },
+                        aiNotice.ifBlank { "Add any API key (OpenAI, Groq, Gemini, Claude, OpenRouter, or custom) in Studio → Settings & Stats." },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
                         modifier = Modifier.padding(12.dp)
