@@ -37,11 +37,45 @@ object EpubEngine {
         """^\s*(author'?s?\s*note|translator'?s?\s*note|t/n:|editor'?s?\s*note|tl\s*note|\*{3,}|-{3,}|={3,}|_{3,}|support\s+us\s+on\s+patreon|read\s+latest\s+chapters?\s+at|prev\s+chapter\s*\|?\s*next\s+chapter).*$""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE)
     )
+    private val PUNCT_ONLY_REGEX = Regex("""^[\*\-=_~•·\s]+$""")
+    private val NON_CONTENT_TAG_REGEX = Regex(
+        """<(script|style|noscript|iframe)\b(?![^>]*/>)[^>]*>[\s\S]*?</\1>""",
+        RegexOption.IGNORE_CASE
+    )
+    private val HIDDEN_SPAN_REGEX = Regex(
+        """<span\b[^>]*style\s*=\s*["'][^"']*(?:display\s*:\s*none|visibility\s*:\s*hidden|(?:^|;|\s)font-size\s*:\s*0(?:\.0+)?\s*(?:px|pt|em|rem|%)?\s*(?:;|$)|(?:^|;|\s)opacity\s*:\s*0(?:\.0+)?\s*(?:;|$))[^"']*["'][^>]*>[^<]*</span>""",
+        RegexOption.IGNORE_CASE
+    )
+    private val HTML_COMMENT_REGEX = Regex("""<!--[\s\S]*?-->""")
+    private val BARE_AMP_REGEX = Regex("""&(?!(?:amp|lt|gt|quot|apos|nbsp|#\d+|#x[0-9a-fA-F]+);)""")
+    private val BODY_EXTRACT_REGEX = Regex("""<body\b[^>]*>([\s\S]*?)</body>""", RegexOption.IGNORE_CASE)
+    private val BLOCK_TAG_REGEX = Regex("""</?(?:p|div|br|h[1-6]|li|tr|blockquote|section|article)\b[^>]*>""", RegexOption.IGNORE_CASE)
+    private val TAG_STRIP_REGEX = Regex("""<[^>]+>""")
+    private val HORIZONTAL_WS_REGEX = Regex("""[ \t]+""")
+    private val PARA_SPLIT_REGEX = Regex("""\n{2,}""")
+    private val SINGLE_NL_REGEX = Regex("""\n+""")
+    private val CHAPTER_SPLIT_REGEX = Regex(
+        """(?m)^(?=(?:Chapter|CHAPTER|Prologue|Epilogue|Part|Volume)\s+[\dIVXLCDM]+.*$)"""
+    )
+
+    private fun countWords(text: String): Int {
+        var count = 0
+        var inWord = false
+        for (i in 0 until text.length) {
+            if (text[i].isWhitespace()) {
+                inWord = false
+            } else if (!inWord) {
+                inWord = true
+                count++
+            }
+        }
+        return count
+    }
 
     fun isClutterParagraph(text: String): Boolean {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return true
-        if (trimmed.matches(Regex("""^[\*\-=_~•·\s]+$"""))) return true
+        if (PUNCT_ONLY_REGEX.matches(trimmed)) return true
         return CLUTTER_LINE_REGEX.matches(trimmed)
     }
 
@@ -54,26 +88,21 @@ object EpubEngine {
     fun sanitizeHtml(rawHtml: String): Pair<String, Int> {
         var issues = 0
         var s = rawHtml
-        val scriptCount = Regex("""<(script|style|noscript|iframe|aside|nav|footer)[^>]*>[\s\S]*?</\1>""", RegexOption.IGNORE_CASE)
-            .findAll(s).count()
-        if (scriptCount > 0) {
-            issues += scriptCount
-            s = s.replace(Regex("""<(script|style|noscript|iframe|aside|nav|footer)[^>]*>[\s\S]*?</\1>""", RegexOption.IGNORE_CASE), "")
+        val nonContentHits = NON_CONTENT_TAG_REGEX.findAll(s).count()
+        if (nonContentHits > 0) {
+            issues += nonContentHits
+            s = s.replace(NON_CONTENT_TAG_REGEX, "")
         }
-        // Strip hidden anti-scraping spans (display:none, font-size:0, opacity:0, visibility:hidden)
-        val hiddenRegex = Regex(
-            """<span[^>]*style\s*=\s*["'][^"']*(display\s*:\s*none|font-size\s*:\s*0|opacity\s*:\s*0|visibility\s*:\s*hidden)[^"']*["'][^>]*>[\s\S]*?</span>""",
-            RegexOption.IGNORE_CASE
-        )
-        val hiddenHits = hiddenRegex.findAll(s).count()
+        // Strip truly hidden anti-scraping spans without matching e.g. font-size:0.9em or opacity:0.8
+        val hiddenHits = HIDDEN_SPAN_REGEX.findAll(s).count()
         if (hiddenHits > 0) {
             issues += hiddenHits
-            s = s.replace(hiddenRegex, "")
+            s = s.replace(HIDDEN_SPAN_REGEX, "")
         }
         // Strip HTML comments / watermarks
-        s = s.replace(Regex("""<!--[\s\S]*?-->"""), "")
+        s = s.replace(HTML_COMMENT_REGEX, "")
         // Repair bare ampersands
-        val repairedAmp = s.replace(Regex("""&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)"""), "&amp;")
+        val repairedAmp = s.replace(BARE_AMP_REGEX, "&amp;")
         if (repairedAmp != s) {
             issues++
             s = repairedAmp
@@ -81,35 +110,53 @@ object EpubEngine {
         return s to issues
     }
 
+    private fun stripHtmlTagsFallback(html: String): String =
+        html.replace(TAG_STRIP_REGEX, " ")
+            .replace("&nbsp;", " ")
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+
     fun htmlToCleanParagraphs(rawHtml: String): Pair<String, Int> {
-        val (sanitized, issues) = sanitizeHtml(rawHtml)
-        val blockNormalized = sanitized
-            .replace(Regex("""</?(p|div|br|h[1-6]|li|tr|blockquote)[^>]*>""", RegexOption.IGNORE_CASE), "\n\n")
-        val plain = Html.fromHtml(blockNormalized, Html.FROM_HTML_MODE_LEGACY).toString()
+        val bodyOnly = BODY_EXTRACT_REGEX.find(rawHtml)?.groupValues?.get(1) ?: rawHtml
+        val (sanitized, issues) = sanitizeHtml(bodyOnly)
+        val blockNormalized = sanitized.replace(BLOCK_TAG_REGEX, "\n\n")
+        val decoded = runCatching {
+            Html.fromHtml(blockNormalized, Html.FROM_HTML_MODE_LEGACY).toString()
+        }.getOrNull().orEmpty().let { fromAndroid ->
+            if (fromAndroid.isBlank() && blockNormalized.contains('<')) {
+                stripHtmlTagsFallback(blockNormalized)
+            } else {
+                fromAndroid
+            }
+        }
+        val plain = decoded
             .replace('\u00A0', ' ')
-            .replace(Regex("""[ \t]+"""), " ")
-        val paragraphs = plain
-            .split(Regex("""\n{2,}"""))
-            .map { it.trim().replace(Regex("""\n+"""), " ") }
-            .filter { it.isNotBlank() && !isClutterParagraph(it) }
-        return paragraphs.joinToString("\n\n") to issues
+            .replace(HORIZONTAL_WS_REGEX, " ")
+        val rawParagraphs = plain
+            .split(PARA_SPLIT_REGEX)
+            .map { it.trim().replace(SINGLE_NL_REGEX, " ") }
+            .filter { it.isNotBlank() }
+        val filtered = rawParagraphs.filter { !isClutterParagraph(it) }
+        val finalParagraphs = if (filtered.isNotEmpty()) filtered else rawParagraphs
+        return finalParagraphs.joinToString("\n\n") to issues
     }
 
     fun convertPlainTextToChapters(raw: String, fallbackTitle: String): List<ChapterEntity> {
         val normalized = raw.replace("\r\n", "\n").replace("\r", "\n").trim()
-        val chapterSplitRegex = Regex(
-            """(?m)^(?=(?:Chapter|CHAPTER|Prologue|Epilogue|Part|Volume)\s+[\dIVXLCDM]+.*$)"""
-        )
-        val chunks = normalized.split(chapterSplitRegex).map { it.trim() }.filter { it.isNotBlank() }
+        val chunks = normalized.split(CHAPTER_SPLIT_REGEX).map { it.trim() }.filter { it.isNotBlank() }
         if (chunks.size <= 1) {
-            val cleaned = normalized.split(Regex("""\n{2,}""")).map { it.trim() }.filter { it.isNotBlank() }.joinToString("\n\n")
+            val cleaned = normalized.split(PARA_SPLIT_REGEX).map { it.trim() }.filter { it.isNotBlank() }.joinToString("\n\n")
             return listOf(
                 ChapterEntity(
                     bookId = 0L,
                     chapterIndex = 0,
                     title = fallbackTitle.ifBlank { "Chapter 1" },
                     content = cleaned,
-                    wordCount = cleaned.split(Regex("\\s+")).count { it.isNotBlank() }
+                    wordCount = countWords(cleaned)
                 )
             )
         }
@@ -118,13 +165,13 @@ object EpubEngine {
             val title = lines.firstOrNull()?.trim()?.take(90) ?: "Chapter ${idx + 1}"
             val body = lines.drop(1).joinToString("\n").trim()
                 .ifBlank { chunk }
-            val paragraphs = body.split(Regex("""\n{2,}""")).map { it.trim() }.filter { it.isNotBlank() }.joinToString("\n\n")
+            val paragraphs = body.split(PARA_SPLIT_REGEX).map { it.trim() }.filter { it.isNotBlank() }.joinToString("\n\n")
             ChapterEntity(
                 bookId = 0L,
                 chapterIndex = idx,
                 title = title,
                 content = paragraphs,
-                wordCount = paragraphs.split(Regex("\\s+")).count { it.isNotBlank() },
+                wordCount = countWords(paragraphs),
                 isBroken = paragraphs.length < 30
             )
         }
@@ -136,10 +183,21 @@ object EpubEngine {
                 val lower = displayName.lowercase()
                 val baseTitle = displayName.substringBeforeLast('.').replace('_', ' ').replace('-', ' ').trim()
                     .ifBlank { "Imported Book" }
+                val mimeType = runCatching { context.contentResolver.getType(uri) }.getOrNull().orEmpty()
+                val isEpub = lower.endsWith(".epub") || mimeType.contains("epub", ignoreCase = true)
+                if (isEpub && uri.scheme.equals("file", ignoreCase = true)) {
+                    val filePath = uri.path
+                    if (!filePath.isNullOrBlank()) {
+                        val file = File(filePath)
+                        if (file.exists() && file.canRead()) {
+                            return@runCatching parseEpubFile(context, file, baseTitle)
+                        }
+                    }
+                }
                 context.contentResolver.openInputStream(uri)?.use { stream ->
                     when {
-                        lower.endsWith(".epub") -> parseEpubStream(context, stream, baseTitle)
-                        lower.endsWith(".html") || lower.endsWith(".htm") || lower.endsWith(".xhtml") -> {
+                        isEpub -> parseEpubStream(context, stream, baseTitle)
+                        lower.endsWith(".html") || lower.endsWith(".htm") || lower.endsWith(".xhtml") || lower.endsWith(".xht") -> {
                             val raw = readBoundedText(stream, MAX_TEXT_IMPORT_BYTES)
                             val (text, issues) = htmlToCleanParagraphs(raw)
                             val titleMatch = Regex("""<title[^>]*>([\s\S]*?)</title>""", RegexOption.IGNORE_CASE).find(raw)
@@ -233,8 +291,20 @@ object EpubEngine {
 
     private val MAX_TEXT_IMPORT_BYTES = 24 * 1024 * 1024
     private val MAX_EPUB_ENTRY_BYTES = 16 * 1024 * 1024
-    private val MAX_EPUB_TOTAL_BYTES = 96 * 1024 * 1024
-    private val MAX_EPUB_ENTRIES = 2500
+    private val MAX_EPUB_TEXT_BYTES = 64 * 1024 * 1024
+    private val MAX_EPUB_IMAGE_BYTES = 24 * 1024 * 1024
+    private val MAX_EPUB_ENTRIES = 6000
+
+    private val XML_ENCODING_REGEX = Regex("""encoding\s*=\s*["']([A-Za-z0-9._-]+)["']""", RegexOption.IGNORE_CASE)
+    private val CONTAINER_ROOTFILE_REGEX = Regex("""<(?:\w+:)?rootfile\b[^>]*\bfull-path\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val OPF_ITEM_REGEX = Regex("""<(?:\w+:)?item\b([^>]+)/?>""", RegexOption.IGNORE_CASE)
+    private val OPF_ITEMREF_REGEX = Regex("""<(?:\w+:)?itemref\b[^>]*\bidref\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val ATTR_ID_REGEX = Regex("""\bid\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val ATTR_HREF_REGEX = Regex("""\bhref\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val ATTR_MEDIA_REGEX = Regex("""\bmedia-type\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val OPF_SUBJECT_REGEX = Regex("""<(?:dc:)?subject[^>]*>([\s\S]*?)</(?:dc:)?subject>""", RegexOption.IGNORE_CASE)
+    private val IMG_TAG_REGEX = Regex("""<(?:img|image)\b[^>]+(?:src|href)\s*=\s*["']([^"']+)["'][^>]*/?>""", RegexOption.IGNORE_CASE)
+    private val HEADING_EXTRACT_REGEX = Regex("""<h[1-3]\b[^>]*>([\s\S]*?)</h[1-3]>""", RegexOption.IGNORE_CASE)
 
     private fun readBoundedBytes(input: InputStream, maxBytes: Int): ByteArray {
         val out = ByteArrayOutputStream(minOf(maxBytes, 16 * 1024))
@@ -250,49 +320,174 @@ object EpubEngine {
     }
 
     private fun readBoundedText(input: InputStream, maxBytes: Int): String =
-        readBoundedBytes(input, maxBytes).toString(Charsets.UTF_8)
+        decodeTextBytes(readBoundedBytes(input, maxBytes))
 
-    private fun shouldKeepEpubEntry(entryName: String): Boolean {
-        val low = entryName.lowercase()
+    private fun decodeTextBytes(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return ""
+        if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
+            return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+        }
+        if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
+            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+        }
+        if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
+            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+        }
+        val probe = String(bytes, 0, minOf(bytes.size, 512), Charsets.ISO_8859_1)
+        val enc = XML_ENCODING_REGEX.find(probe)?.groupValues?.get(1)
+        val charset = if (!enc.isNullOrBlank()) {
+            runCatching { java.nio.charset.Charset.forName(enc) }.getOrElse { Charsets.UTF_8 }
+        } else {
+            Charsets.UTF_8
+        }
+        return String(bytes, charset).trimStart('\uFEFF')
+    }
+
+    private fun isImageEntry(low: String): Boolean =
+        low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".png") || low.endsWith(".webp") || low.endsWith(".gif")
+
+    private fun isTextOrMetaEntry(low: String): Boolean {
+        val lastSeg = low.substringAfterLast('/')
         return low.endsWith(".opf") ||
             low.endsWith(".ncx") ||
             low.endsWith(".xhtml") ||
             low.endsWith(".html") ||
             low.endsWith(".htm") ||
+            low.endsWith(".xht") ||
+            low.endsWith(".html5") ||
             low.endsWith(".xml") ||
-            low.endsWith(".jpg") ||
-            low.endsWith(".jpeg") ||
-            low.endsWith(".png") ||
-            low.endsWith(".webp") ||
-            low.endsWith(".gif")
+            (lastSeg.isNotEmpty() && lastSeg != "mimetype" && !lastSeg.contains('.'))
+    }
+
+    private fun normalizeZipEntryName(rawName: String): String {
+        var s = rawName.replace('\\', '/').trimStart('/')
+        while (s.startsWith("./")) s = s.substring(2)
+        return s
+    }
+
+    private fun normalizeZipPath(baseDir: String, rawHref: String): String {
+        val unescaped = rawHref.replace("&amp;", "&").trim()
+        val noFrag = unescaped.substringBefore('#').substringBefore('?').trim()
+        val decoded = runCatching {
+            java.net.URLDecoder.decode(noFrag.replace("+", "%2B"), "UTF-8")
+        }.getOrDefault(noFrag)
+        val combined = if (baseDir.isBlank() || decoded.startsWith("/")) {
+            decoded.trimStart('/')
+        } else {
+            "$baseDir/$decoded"
+        }
+        val parts = ArrayDeque<String>()
+        for (seg in combined.replace('\\', '/').split('/')) {
+            when (seg) {
+                "", "." -> Unit
+                ".." -> if (parts.isNotEmpty()) parts.removeLast()
+                else -> parts.addLast(seg)
+            }
+        }
+        return parts.joinToString("/")
+    }
+
+    internal fun parseEpubFile(context: Context, file: File, fallbackTitle: String): ParsedImportResult {
+        val entries = linkedMapOf<String, ByteArray>()
+        var totalTextBytes = 0
+        var totalImageBytes = 0
+        java.util.zip.ZipFile(file).use { zip ->
+            val enumEntries = zip.entries()
+            var count = 0
+            while (enumEntries.hasMoreElements() && count < MAX_EPUB_ENTRIES) {
+                val entry = enumEntries.nextElement()
+                count++
+                if (entry.isDirectory) continue
+                val normalized = normalizeZipEntryName(entry.name)
+                if (normalized.isBlank() || normalized.contains("../")) continue
+                val low = normalized.lowercase()
+                when {
+                    isTextOrMetaEntry(low) -> {
+                        val remaining = (MAX_EPUB_TEXT_BYTES - totalTextBytes).coerceAtLeast(0)
+                        val cap = minOf(MAX_EPUB_ENTRY_BYTES, remaining)
+                        if (cap > 0) {
+                            val bytes = zip.getInputStream(entry).use { readBoundedBytes(it, cap) }
+                            totalTextBytes += bytes.size
+                            entries[normalized] = bytes
+                        }
+                    }
+                    isImageEntry(low) -> {
+                        val remaining = (MAX_EPUB_IMAGE_BYTES - totalImageBytes).coerceAtLeast(0)
+                        val cap = minOf(8 * 1024 * 1024, remaining)
+                        if (cap > 0) {
+                            val bytes = zip.getInputStream(entry).use { readBoundedBytes(it, cap) }
+                            totalImageBytes += bytes.size
+                            entries[normalized] = bytes
+                        }
+                    }
+                }
+            }
+        }
+        return parseEpubEntries(context, entries, fallbackTitle)
     }
 
     internal fun parseEpubStream(context: Context, input: InputStream, fallbackTitle: String): ParsedImportResult {
-        val entries = mutableMapOf<String, ByteArray>()
-        var totalBytesRead = 0
+        val entries = linkedMapOf<String, ByteArray>()
+        var totalTextBytes = 0
+        var totalImageBytes = 0
         var entryCount = 0
         ZipInputStream(java.io.BufferedInputStream(input, 32 * 1024)).use { zis ->
             var entry = zis.nextEntry
-            while (entry != null && entryCount < MAX_EPUB_ENTRIES && totalBytesRead < MAX_EPUB_TOTAL_BYTES) {
+            while (entry != null && entryCount < MAX_EPUB_ENTRIES) {
                 entryCount++
-                val normalized = entry.name.replace('\\', '/').trimStart('/')
-                if (!entry.isDirectory && !normalized.contains("../") && shouldKeepEpubEntry(normalized)) {
-                    val remaining = (MAX_EPUB_TOTAL_BYTES - totalBytesRead).coerceAtLeast(0)
-                    val cap = minOf(MAX_EPUB_ENTRY_BYTES, remaining)
-                    if (cap > 0) {
-                        val bytes = readBoundedBytes(zis, cap)
-                        totalBytesRead += bytes.size
-                        entries[normalized] = bytes
+                val normalized = normalizeZipEntryName(entry.name)
+                if (!entry.isDirectory && normalized.isNotBlank() && !normalized.contains("../")) {
+                    val low = normalized.lowercase()
+                    when {
+                        isTextOrMetaEntry(low) -> {
+                            val remaining = (MAX_EPUB_TEXT_BYTES - totalTextBytes).coerceAtLeast(0)
+                            val cap = minOf(MAX_EPUB_ENTRY_BYTES, remaining)
+                            if (cap > 0) {
+                                val bytes = readBoundedBytes(zis, cap)
+                                totalTextBytes += bytes.size
+                                entries[normalized] = bytes
+                            }
+                        }
+                        isImageEntry(low) -> {
+                            val remaining = (MAX_EPUB_IMAGE_BYTES - totalImageBytes).coerceAtLeast(0)
+                            val cap = minOf(8 * 1024 * 1024, remaining)
+                            if (cap > 0) {
+                                val bytes = readBoundedBytes(zis, cap)
+                                totalImageBytes += bytes.size
+                                entries[normalized] = bytes
+                            }
+                        }
                     }
                 }
                 zis.closeEntry()
                 entry = zis.nextEntry
             }
         }
+        return parseEpubEntries(context, entries, fallbackTitle)
+    }
 
-        val opfEntry = entries.entries.firstOrNull { it.key.endsWith(".opf", ignoreCase = true) }
-        val opfText = opfEntry?.value?.toString(Charsets.UTF_8).orEmpty()
-        val opfDir = opfEntry?.key?.substringBeforeLast('/', "").orEmpty()
+    private fun parseEpubEntries(
+        context: Context,
+        entries: Map<String, ByteArray>,
+        fallbackTitle: String,
+    ): ParsedImportResult {
+        val entriesLower = HashMap<String, Pair<String, ByteArray>>(entries.size * 2)
+        entries.forEach { (k, v) -> entriesLower[k.lowercase()] = k to v }
+
+        fun findEntry(path: String): Pair<String, ByteArray>? {
+            entries[path]?.let { return path to it }
+            return entriesLower[path.lowercase()]
+        }
+
+        // Locate OPF via META-INF/container.xml first, then fallback to first .opf
+        val containerText = findEntry("META-INF/container.xml")?.second?.let(::decodeTextBytes).orEmpty()
+        val containerOpfPath = CONTAINER_ROOTFILE_REGEX.find(containerText)?.groupValues?.get(1)?.let {
+            normalizeZipPath("", it)
+        }
+        val opfEntry = containerOpfPath?.let { findEntry(it) }
+            ?: entries.entries.firstOrNull { it.key.endsWith(".opf", ignoreCase = true) }?.toPair()
+        val opfText = opfEntry?.second?.let(::decodeTextBytes).orEmpty()
+        val opfDir = opfEntry?.first?.substringBeforeLast('/', "").orEmpty()
 
         fun tagValue(name: String): String? =
             Regex("""<(?:dc:)?$name[^>]*>([\s\S]*?)</(?:dc:)?$name>""", RegexOption.IGNORE_CASE)
@@ -304,29 +499,28 @@ object EpubEngine {
         val author = tagValue("creator") ?: "Unknown Author"
         val description = tagValue("description").orEmpty()
         val subjectTags = linkedMapOf<String, String>()
-        Regex("""<(?:dc:)?subject[^>]*>([\s\S]*?)</(?:dc:)?subject>""", RegexOption.IGNORE_CASE)
-            .findAll(opfText)
-            .forEach { m ->
-                val raw = Html.fromHtml(m.groupValues[1], Html.FROM_HTML_MODE_LEGACY).toString().trim()
-                Ao3AutoTagger.splitMetadataValues(raw).forEach { clean ->
-                    val k = clean.lowercase()
-                    if (!subjectTags.containsKey(k)) subjectTags[k] = clean
-                }
+        OPF_SUBJECT_REGEX.findAll(opfText).forEach { m ->
+            val raw = Html.fromHtml(m.groupValues[1], Html.FROM_HTML_MODE_LEGACY).toString().trim()
+            Ao3AutoTagger.splitMetadataValues(raw).forEach { clean ->
+                val k = clean.lowercase()
+                if (!subjectTags.containsKey(k)) subjectTags[k] = clean
             }
-        val sourceUrl = Regex("""<meta\s+name="lumina:sourceUrl"\s+content="([^"]+)"""")
+        }
+        val sourceUrl = Regex("""<meta\s+name=["']lumina:sourceUrl["']\s+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
             .find(opfText)?.groupValues?.get(1).orEmpty()
 
-        val manifest = mutableMapOf<String, String>()
-        Regex("""<item\b([^>]+)/?>""", RegexOption.IGNORE_CASE).findAll(opfText).forEach { m ->
+        data class ManifestItem(val href: String, val mediaType: String)
+        val manifest = mutableMapOf<String, ManifestItem>()
+        OPF_ITEM_REGEX.findAll(opfText).forEach { m ->
             val attrs = m.groupValues[1]
-            val id = Regex("""id="([^"]+)"""").find(attrs)?.groupValues?.get(1)
-            val href = Regex("""href="([^"]+)"""").find(attrs)?.groupValues?.get(1)
-            if (id != null && href != null) manifest[id] = href
+            val id = ATTR_ID_REGEX.find(attrs)?.groupValues?.get(1)
+            val href = ATTR_HREF_REGEX.find(attrs)?.groupValues?.get(1)
+            val media = ATTR_MEDIA_REGEX.find(attrs)?.groupValues?.get(1).orEmpty()
+            if (id != null && href != null) manifest[id] = ManifestItem(href, media)
         }
 
-        val spineHrefs = Regex("""<itemref\b[^>]*idref="([^"]+)"[^>]*>""", RegexOption.IGNORE_CASE)
-            .findAll(opfText)
-            .mapNotNull { manifest[it.groupValues[1]] }
+        val spineHrefs = OPF_ITEMREF_REGEX.findAll(opfText)
+            .mapNotNull { manifest[it.groupValues[1]]?.href }
             .toList()
 
         // Extract all embedded images so chapters display illustrations inline
@@ -334,67 +528,133 @@ object EpubEngine {
         val extractedImages = mutableMapOf<String, String>()
         entries.entries.forEach { (k, bytes) ->
             val low = k.lowercase()
-            if (low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".png") || low.endsWith(".webp") || low.endsWith(".gif")) {
+            if (isImageEntry(low)) {
                 val safeName = k.substringAfterLast('/').replace(Regex("[^a-zA-Z0-9._-]"), "_")
                 val outFile = File(imgDir, safeName)
                 runCatching {
                     outFile.writeBytes(bytes)
                     extractedImages[k] = outFile.absolutePath
+                    extractedImages[low] = outFile.absolutePath
                     extractedImages[k.substringAfterLast('/')] = outFile.absolutePath
                 }
             }
         }
 
-        val xhtmlCandidates = if (spineHrefs.isNotEmpty()) {
-            spineHrefs.mapNotNull { href ->
-                val full = if (opfDir.isBlank()) href else "$opfDir/$href"
-                (entries[full] ?: entries[href])?.let { full to it }
+        fun resolveHrefCandidate(rawHref: String): Pair<String, ByteArray>? {
+            val resolved = normalizeZipPath(opfDir, rawHref)
+            findEntry(resolved)?.let { return it }
+            val rawNoFrag = normalizeZipPath("", rawHref)
+            findEntry(rawNoFrag)?.let { return it }
+            val base = resolved.substringAfterLast('/')
+            if (base.isNotBlank()) {
+                val byBase = entries.entries.firstOrNull {
+                    it.key.substringAfterLast('/').equals(base, ignoreCase = true)
+                }
+                if (byBase != null) return byBase.key to byBase.value
             }
-        } else {
+            return null
+        }
+
+        val spineCandidates = spineHrefs.mapNotNull { resolveHrefCandidate(it) }
+        val fallbackHtmlCandidates by lazy {
             entries.entries
-                .filter { it.key.endsWith(".xhtml", true) || it.key.endsWith(".html", true) || it.key.endsWith(".htm", true) }
+                .filter { (k, _) ->
+                    val low = k.lowercase()
+                    (low.endsWith(".xhtml") || low.endsWith(".html") || low.endsWith(".htm") || low.endsWith(".xht") || low.endsWith(".html5")) &&
+                        !low.startsWith("meta-inf/")
+                }
                 .sortedBy { it.key }
                 .map { it.key to it.value }
         }
-
-        var totalRepairs = 0
-        val chapters = mutableListOf<ChapterEntity>()
-        val seenTitles = mutableSetOf<String>()
-        val imgTagRegex = Regex("""<(?:img|image)[^>]+(?:src|href)=["']([^"']+)["'][^>]*/?>""", RegexOption.IGNORE_CASE)
-        xhtmlCandidates.forEach { (entryPath, bytes) ->
-            val rawHtml = bytes.toString(Charsets.UTF_8)
-            val entryDir = entryPath.substringBeforeLast('/', "")
-            val htmlWithMarkers = imgTagRegex.replace(rawHtml) { m ->
-                val src = m.groupValues[1].substringAfter('#').substringBefore('?')
-                val resolved = if (entryDir.isBlank()) src else "$entryDir/$src"
-                val baseName = src.substringAfterLast('/')
-                val localPath = extractedImages[resolved] ?: extractedImages[src] ?: extractedImages[baseName]
-                if (localPath != null) "\n\n[[LUMINA_IMG:$localPath]]\n\n" else ""
-            }
-            val (cleanText, repairs) = htmlToCleanParagraphs(htmlWithMarkers)
-            totalRepairs += repairs
-            if (cleanText.length < 10 && !cleanText.contains("[[LUMINA_IMG:")) return@forEach
-            val heading = Regex("""<h[1-3][^>]*>([\s\S]*?)</h[1-3]>""", RegexOption.IGNORE_CASE)
-                .find(rawHtml)?.groupValues?.get(1)
-                ?.let { Html.fromHtml(it, Html.FROM_HTML_MODE_LEGACY).toString().trim() }
-                ?.takeIf { it.isNotBlank() && it.length < 95 }
-                ?: "Chapter ${chapters.size + 1}"
-            val isDup = !seenTitles.add(heading.lowercase())
-            chapters.add(
-                ChapterEntity(
-                    bookId = 0L,
-                    chapterIndex = chapters.size,
-                    title = heading,
-                    content = cleanText,
-                    wordCount = cleanText.split(Regex("\\s+")).count { it.isNotBlank() && !it.startsWith("[[LUMINA_IMG:") },
-                    isBroken = cleanText.length < 40 && !cleanText.contains("[[LUMINA_IMG:"),
-                    isDuplicate = isDup
-                )
-            )
+        val manifestHtmlCandidates by lazy {
+            manifest.values
+                .filter { item ->
+                    val mt = item.mediaType.lowercase()
+                    val h = item.href.lowercase()
+                    mt.contains("html") || h.endsWith(".xhtml") || h.endsWith(".html") || h.endsWith(".htm") || h.endsWith(".xht") || h.endsWith(".html5")
+                }
+                .mapNotNull { resolveHrefCandidate(it.href) }
+                .distinctBy { it.first }
         }
 
+        val xhtmlCandidates = when {
+            spineCandidates.isNotEmpty() -> spineCandidates
+            manifestHtmlCandidates.isNotEmpty() -> manifestHtmlCandidates
+            else -> fallbackHtmlCandidates
+        }
+
+        var totalRepairs = 0
+        val seenTitles = mutableSetOf<String>()
+
+        fun extractChaptersFrom(candidates: List<Pair<String, ByteArray>>, minChars: Int): MutableList<ChapterEntity> {
+            val out = mutableListOf<ChapterEntity>()
+            candidates.forEach { (entryPath, bytes) ->
+                val rawHtml = decodeTextBytes(bytes)
+                val entryDir = entryPath.substringBeforeLast('/', "")
+                val htmlWithMarkers = IMG_TAG_REGEX.replace(rawHtml) { m ->
+                    val src = m.groupValues[1]
+                    val resolved = normalizeZipPath(entryDir, src)
+                    val baseName = resolved.substringAfterLast('/')
+                    val localPath = extractedImages[resolved]
+                        ?: extractedImages[resolved.lowercase()]
+                        ?: extractedImages[baseName]
+                    if (localPath != null) "\n\n[[LUMINA_IMG:$localPath]]\n\n" else ""
+                }
+                val (cleanText, repairs) = htmlToCleanParagraphs(htmlWithMarkers)
+                totalRepairs += repairs
+                if (cleanText.length < minChars && !cleanText.contains("[[LUMINA_IMG:")) return@forEach
+                val heading = HEADING_EXTRACT_REGEX
+                    .find(rawHtml)?.groupValues?.get(1)
+                    ?.let { Html.fromHtml(it, Html.FROM_HTML_MODE_LEGACY).toString().trim() }
+                    ?.takeIf { it.isNotBlank() && it.length < 95 }
+                    ?: "Chapter ${out.size + 1}"
+                val isDup = !seenTitles.add(heading.lowercase())
+                out.add(
+                    ChapterEntity(
+                        bookId = 0L,
+                        chapterIndex = out.size,
+                        title = heading,
+                        content = cleanText,
+                        wordCount = cleanText.split(HORIZONTAL_WS_REGEX).count { it.isNotBlank() && !it.startsWith("[[LUMINA_IMG:") },
+                        isBroken = cleanText.length < 40 && !cleanText.contains("[[LUMINA_IMG:"),
+                        isDuplicate = isDup
+                    )
+                )
+            }
+            return out
+        }
+
+        var chapters = extractChaptersFrom(xhtmlCandidates, minChars = 10)
+        // If spine/manifest pointed only to cover/nav/short entries, fall back across all HTML/XHTML files in ZIP
+        if (chapters.isEmpty()) {
+            seenTitles.clear()
+            chapters = extractChaptersFrom(fallbackHtmlCandidates, minChars = 2)
+        }
+        // Final fallback: check XML prose entries if an archive used .xml files for chapters
+        if (chapters.isEmpty()) {
+            val xmlCandidates = entries.entries
+                .filter { (k, _) ->
+                    val low = k.lowercase()
+                    low.endsWith(".xml") &&
+                        !low.startsWith("meta-inf/") &&
+                        !low.endsWith("toc.xml")
+                }
+                .sortedBy { it.key }
+                .map { it.key to it.value }
+            if (xmlCandidates.isNotEmpty()) {
+                seenTitles.clear()
+                chapters = extractChaptersFrom(xmlCandidates, minChars = 2)
+            }
+        }
+
+        val hasDrm = findEntry("META-INF/encryption.xml") != null || findEntry("META-INF/rights.xml") != null
         val finalChapters = if (chapters.isEmpty()) {
-            listOf(ChapterEntity(bookId = 0L, chapterIndex = 0, title = title, content = "No readable text found in EPUB.", isBroken = true))
+            val msg = if (hasDrm) {
+                "This EPUB is DRM-protected and cannot be decrypted by Lumina."
+            } else {
+                "No readable text found in EPUB."
+            }
+            listOf(ChapterEntity(bookId = 0L, chapterIndex = 0, title = title, content = msg, isBroken = true))
         } else chapters
 
         // Extract cover image if present

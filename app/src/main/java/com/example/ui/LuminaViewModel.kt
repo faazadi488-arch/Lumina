@@ -560,7 +560,14 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
         var lazyLoadAttempted = false
         readerChaptersJob = viewModelScope.launch {
             repository.observeChapters(bookId).collect { chapters ->
-                if (chapters.isEmpty() && !lazyLoadAttempted) {
+                val needsHeal = chapters.isEmpty() || (
+                    chapters.size == 1 && (
+                        chapters[0].content == "No readable text found in EPUB." ||
+                            chapters[0].content == "No readable chapters found inside this EPUB." ||
+                            (chapters[0].isBroken && chapters[0].wordCount == 0)
+                        )
+                    )
+                if (needsHeal && !lazyLoadAttempted) {
                     val bookNow = repository.getBookById(bookId)
                     if (bookNow != null && bookNow.filePath.isNotBlank()) {
                         lazyLoadAttempted = true
@@ -569,7 +576,7 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
                             lazyLoadChaptersFromSource(bookNow)
                         }
                     }
-                    return@collect
+                    if (chapters.isEmpty()) return@collect
                 }
                 val jumpChapter = _pendingSearchJump.value?.takeIf { it.bookId == bookId }?.chapterIndex
                 val currentIdx = (jumpChapter ?: _readerState.value.book?.lastChapterIndex ?: 0)
@@ -1023,11 +1030,21 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         showToast("Loading \"${book.title}\"…")
-        val uri = if (path.startsWith("content://")) Uri.parse(path) else Uri.fromFile(File(path))
-        val parsed = EpubEngine.importFromUri(ctx, uri, book.title + ".epub")
+        val parsed = if (path.startsWith("content://")) {
+            EpubEngine.importFromUri(ctx, Uri.parse(path), book.title + ".epub")
+        } else {
+            val file = File(path)
+            if (!file.exists()) {
+                Result.failure(java.io.FileNotFoundException("File not found at $path"))
+            } else {
+                kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    runCatching { EpubEngine.parseEpubFile(ctx, file, book.title) }
+                }
+            }
+        }
         parsed.onSuccess { res ->
             val chapters = res.chapters.ifEmpty {
-                listOf(ChapterEntity(bookId = book.id, chapterIndex = 0, title = book.title, content = "No readable chapters found inside this EPUB.", wordCount = 0))
+                listOf(ChapterEntity(bookId = book.id, chapterIndex = 0, title = book.title, content = "No readable chapters found inside this EPUB.", wordCount = 0, isBroken = true))
             }
             repository.replaceChaptersForBook(book.id, chapters)
             // Update real title/author/cover if we only had a placeholder filename
