@@ -965,7 +965,9 @@ fun ReaderScreen(
                 text = "${chapterMinsLeft}m ch · ${bookMinsLeft}m left",
                 color = theme.mutedInk.copy(alpha = 0.75f),
                 style = MaterialTheme.typography.labelSmall,
-                modifier = Modifier.padding(end = 6.dp)
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.padding(start = 6.dp, end = 6.dp)
             )
             if (showChrome) {
                 IconButton(onClick = {
@@ -1078,8 +1080,8 @@ fun ReaderScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                            .padding(horizontal = 4.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         IconButton(onClick = { activeSheet = ReaderSheet.CHAPTERS }, modifier = Modifier.testTag("reader_chapters_button")) {
@@ -1095,13 +1097,13 @@ fun ReaderScreen(
                                 contentColor = Color(0xFF201500)
                             ),
                             modifier = Modifier
-                                .size(54.dp)
+                                .size(48.dp)
                                 .testTag("reader_tts_play_button")
                         ) {
                             Icon(
                                 imageVector = if (ttsState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                                 contentDescription = if (ttsState.isPlaying) "Pause audio" else "Play audio",
-                                modifier = Modifier.size(30.dp)
+                                modifier = Modifier.size(28.dp)
                             )
                         }
                         IconButton(onClick = { viewModel.ttsEngine.skipNext() }) {

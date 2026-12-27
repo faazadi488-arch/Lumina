@@ -4,12 +4,15 @@ import android.content.Intent
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,7 +22,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -138,20 +143,22 @@ fun StudioScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("Studio", style = MaterialTheme.typography.headlineLarge)
+                Text("Studio", style = MaterialTheme.typography.headlineLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.height(2.dp))
                 Text(
                     "Batch convert, scrape novels, manage API keys, tune TTS & sync.",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             Spacer(Modifier.width(8.dp))
             FilterChip(
-                selected = selectedTab == 3,
+                selected = selectedTab == 3 || settings.aiApiKey.isNotBlank(),
                 onClick = { selectedTab = 3 },
                 leadingIcon = { Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                label = { Text("API Key") },
+                label = { Text(if (settings.aiApiKey.isNotBlank()) "AI Ready" else "API Key", maxLines = 1) },
                 modifier = Modifier.testTag("studio_header_apikey_chip")
             )
         }
@@ -174,32 +181,39 @@ fun StudioScreen(
             }
         }
 
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+                .verticalScroll(rememberScrollState()),
+            contentAlignment = Alignment.TopCenter
         ) {
-            when (selectedTab) {
-                0 -> ConvertAndEpubToolsTab(books, viewModel)
-                1 -> WebScraperTab(
-                    initialUrl = urlField,
-                    onUrlChanged = { urlField = it },
-                    preview = scraperPreview,
-                    isBusy = isScraperBusy,
-                    progressText = scraperProgressText,
-                    books = books,
-                    jobs = jobs,
-                    profiles = siteProfiles,
-                    settings = settings,
-                    viewModel = viewModel,
-                    onOpenBook = onOpenBook
-                )
-                2 -> AudioAndVocabTab(rules, vocab, viewModel)
-                3 -> StatsAndSyncTab(stats, settings, viewModel, onOpenGuide)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 720.dp)
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                when (selectedTab) {
+                    0 -> ConvertAndEpubToolsTab(books, viewModel)
+                    1 -> WebScraperTab(
+                        initialUrl = urlField,
+                        onUrlChanged = { urlField = it },
+                        preview = scraperPreview,
+                        isBusy = isScraperBusy,
+                        progressText = scraperProgressText,
+                        books = books,
+                        jobs = jobs,
+                        profiles = siteProfiles,
+                        settings = settings,
+                        viewModel = viewModel,
+                        onOpenBook = onOpenBook
+                    )
+                    2 -> AudioAndVocabTab(rules, vocab, viewModel)
+                    3 -> StatsAndSyncTab(stats, settings, viewModel, onOpenGuide)
+                }
+                Spacer(Modifier.height(24.dp))
             }
-            Spacer(Modifier.height(24.dp))
         }
     }
 }
@@ -423,9 +437,10 @@ private fun WebScraperTab(
                 onClick = { viewModel.previewNovelUrl(initialUrl, mirrorUrl) },
                 enabled = !isBusy && initialUrl.isNotBlank(),
                 shape = RoundedCornerShape(14.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                 modifier = Modifier.weight(1f)
             ) {
-                Text("Live Preview")
+                Text("Live Preview", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Button(
                 onClick = {
@@ -441,11 +456,12 @@ private fun WebScraperTab(
                 },
                 enabled = !isBusy && initialUrl.isNotBlank(),
                 shape = RoundedCornerShape(14.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                 modifier = Modifier.weight(1f)
             ) {
                 Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("Compile EPUB")
+                Text("Compile EPUB", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
 
@@ -544,11 +560,26 @@ private fun WebScraperTab(
                         .fillMaxWidth()
                         .padding(vertical = 4.dp)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(p.displayName, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
-                        Text(adapter.strategy.label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            p.displayName,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            adapter.strategy.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1
+                        )
                     }
-                    Text("${p.domain} · ${p.bodySelector}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("${p.domain} · ${p.bodySelector}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
             }
@@ -816,9 +847,9 @@ private fun StatsAndSyncTab(
     val activePreset = AiProviderPreset.fromId(settings.aiProvider)
 
     // Promoted to the TOP so API Key entry is immediately visible!
-    StudioCard(title = "AI Provider & API Key (Free Options Available)") {
+    StudioCard(title = "AI Provider & API Key", badge = "Free Tiers") {
         Text(
-            "Stored locally on your device. Pick a free-tier option (Gemini, Groq, OpenRouter :free, Mistral, or local Ollama) or any paid provider — you can switch providers, models, or keys anytime.",
+            "Stored locally on your device. Pick a free-tier option (Gemini, Groq, OpenRouter :free, Mistral, or local Ollama) or any paid provider — switch providers, models, or keys anytime.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -1196,19 +1227,47 @@ private fun StatMetric(label: String, value: String) {
 @Composable
 private fun StudioCard(
     title: String,
+    badge: String? = null,
     content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
 ) {
     Surface(
         shape = RoundedCornerShape(20.dp),
         color = MaterialTheme.colorScheme.surface,
         tonalElevation = 2.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
             modifier = Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             content = {
-                Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        title,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (!badge.isNullOrBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = CircleShape
+                        ) {
+                            Text(
+                                badge,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
                 content()
             }
         )

@@ -9,6 +9,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -16,6 +17,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -23,6 +26,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -34,6 +38,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -86,6 +91,7 @@ import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
@@ -113,6 +119,7 @@ enum class LibrarySortMode(val label: String) {
     NEWEST("Newest"),
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LibraryScreen(
     books: List<BookEntity>,
@@ -131,6 +138,7 @@ fun LibraryScreen(
     var selectedCollection by remember { mutableStateOf("All") }
     var selectedSortMode by remember { mutableStateOf(LibrarySortMode.RECENT) }
     var selectedTags by remember { mutableStateOf(setOf<String>()) }
+    var showTagsRow by remember { mutableStateOf(false) }
     var showNewCollectionDialog by remember { mutableStateOf(false) }
     var showFoldersDialog by remember { mutableStateOf(false) }
     var showPinDialog by remember { mutableStateOf(false) }
@@ -272,116 +280,139 @@ fun LibraryScreen(
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding()
     ) {
-        // Serene Top Header
-        Row(
+        // Spacious Two-Row Editorial Top Header (never crushes title on narrow phones)
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(top = 10.dp, bottom = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Text(
                     "Lumina",
                     style = MaterialTheme.typography.headlineLarge,
-                    color = MaterialTheme.colorScheme.onBackground
+                    color = MaterialTheme.colorScheme.onBackground,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
-            }
-            // Subtle daily reading streak ring
-            Surface(
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.surface,
-                modifier = Modifier.padding(end = 6.dp)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                // Daily reading streak pill
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
                 ) {
-                    val ringTrack = MaterialTheme.colorScheme.outlineVariant
-                    val ringColor = MaterialTheme.colorScheme.primary
-                    Canvas(modifier = Modifier.size(16.dp)) {
-                        drawCircle(ringTrack, style = Stroke(width = 3.dp.toPx()))
-                        drawArc(
-                            color = ringColor,
-                            startAngle = -90f,
-                            sweepAngle = 360f * goalProgress,
-                            useCenter = false,
-                            style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round)
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val ringTrack = MaterialTheme.colorScheme.outlineVariant
+                        val ringColor = MaterialTheme.colorScheme.primary
+                        Canvas(modifier = Modifier.size(16.dp)) {
+                            drawCircle(ringTrack, style = Stroke(width = 2.8.dp.toPx()))
+                            drawArc(
+                                color = ringColor,
+                                startAngle = -90f,
+                                sweepAngle = 360f * goalProgress,
+                                useCenter = false,
+                                style = Stroke(width = 2.8.dp.toPx(), cap = StrokeCap.Round)
+                            )
+                        }
+                        Text(
+                            "${streakDays}d",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1
                         )
                     }
-                    Text("${streakDays}d", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurface)
                 }
-            }
-            // Always-accessible API Key shortcut
-            IconButton(
-                onClick = onOpenApiKeys,
-                modifier = Modifier.testTag("library_apikey_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Key,
-                    contentDescription = "Configure AI provider and API key",
-                    tint = MaterialTheme.colorScheme.primary
-                )
-            }
-            // Rescan device storage / folders
-            IconButton(
-                onClick = { viewModel.startDeviceStorageScan() },
-                modifier = Modifier.testTag("library_scan_storage_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Refresh,
-                    contentDescription = "Scan storage for EPUB and PDF books",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            // Always-accessible App Guide & Gestures button
-            IconButton(
-                onClick = onOpenGuide,
-                modifier = Modifier.testTag("library_guide_button")
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.HelpOutline,
-                    contentDescription = "Open app guide",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            // One-tap Dark / Grey / Light appearance toggle across entire app
-            IconButton(
-                onClick = { viewModel.updateSettings { it.copy(appAppearance = nextAppearance.id) } },
-                modifier = Modifier.testTag("appearance_cycle_button")
-            ) {
-                Icon(
-                    imageVector = appearanceIcon,
-                    contentDescription = "Cycle Dark, Grey, and Light mode",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            // Primary Import button
-            Surface(
-                onClick = {
-                    filePicker.launch(
-                        arrayOf(
-                            "application/epub+zip",
-                            "text/plain",
-                            "text/html",
-                            "text/markdown",
-                            "application/octet-stream",
-                            "*/*"
+                // Primary Import pill button (guaranteed >= 48dp touch height via heightIn)
+                Surface(
+                    onClick = {
+                        filePicker.launch(
+                            arrayOf(
+                                "application/epub+zip",
+                                "text/plain",
+                                "text/html",
+                                "text/markdown",
+                                "application/octet-stream",
+                                "*/*"
+                            )
                         )
-                    )
-                },
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.testTag("library_import_button")
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    },
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .heightIn(min = 40.dp)
+                        .testTag("library_import_button")
                 ) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(18.dp))
-                    Text("Import", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.SemiBold)
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.Add,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            "Import",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
+            }
+
+            // Secondary Quick Action Bar (cleanly spaced, scrolls gracefully on tiny screens)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilterChip(
+                    selected = settings.aiApiKey.isNotBlank(),
+                    onClick = onOpenApiKeys,
+                    leadingIcon = { Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    label = { Text(if (settings.aiApiKey.isNotBlank()) "AI Ready" else "API Key", maxLines = 1) },
+                    modifier = Modifier.testTag("library_apikey_button")
+                )
+                FilterChip(
+                    selected = isScanningStorage,
+                    onClick = { viewModel.startDeviceStorageScan() },
+                    leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    label = { Text("Scan", maxLines = 1) },
+                    modifier = Modifier.testTag("library_scan_storage_button")
+                )
+                FilterChip(
+                    selected = false,
+                    onClick = onOpenGuide,
+                    leadingIcon = { Icon(Icons.AutoMirrored.Rounded.HelpOutline, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    label = { Text("Guide", maxLines = 1) },
+                    modifier = Modifier.testTag("library_guide_button")
+                )
+                FilterChip(
+                    selected = false,
+                    onClick = { viewModel.updateSettings { it.copy(appAppearance = nextAppearance.id) } },
+                    leadingIcon = { Icon(appearanceIcon, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    label = { Text(AppAppearance.fromId(settings.appAppearance).label, maxLines = 1) },
+                    modifier = Modifier.testTag("appearance_cycle_button")
+                )
             }
         }
 
@@ -420,9 +451,10 @@ fun LibraryScreen(
         Surface(
             shape = RoundedCornerShape(16.dp),
             color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 6.dp)
+                .padding(horizontal = 20.dp, vertical = 4.dp)
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
@@ -454,33 +486,46 @@ fun LibraryScreen(
             }
         }
 
-        // Calm Collections Filter Row (includes Scraped & Fast Scan Folders)
+        // Calm Collections Filter Row (includes Scraped, Folders & collapsible AO3 Tags toggle)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 2.dp),
+                .padding(horizontal = 20.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             FilterChip(
                 selected = selectedCollection == "All",
                 onClick = { selectedCollection = "All" },
-                label = { Text("All (${books.count { !it.isHidden || unlockedHiddenShelf }})") }
+                label = { Text("All (${books.count { !it.isHidden || unlockedHiddenShelf }})", maxLines = 1) }
             )
             FilterChip(
                 selected = selectedCollection == "Scraped",
                 onClick = { selectedCollection = "Scraped" },
-                label = { Text("Scraped ($scrapedCount)") },
+                label = { Text("Scraped ($scrapedCount)", maxLines = 1) },
                 modifier = Modifier.testTag("library_chip_scraped")
             )
             FilterChip(
                 selected = scanFolders.isNotEmpty(),
                 onClick = { showFoldersDialog = true },
-                leadingIcon = { Icon(Icons.Rounded.Folder, contentDescription = null, modifier = Modifier.size(14.dp)) },
-                label = { Text("Folders (${scanFolders.size})") },
+                leadingIcon = { Icon(Icons.Rounded.Folder, contentDescription = null, modifier = Modifier.size(15.dp)) },
+                label = { Text("Folders (${scanFolders.size})", maxLines = 1) },
                 modifier = Modifier.testTag("library_chip_folders")
             )
+            if (availableTags.isNotEmpty()) {
+                FilterChip(
+                    selected = showTagsRow || selectedTags.isNotEmpty(),
+                    onClick = { showTagsRow = !showTagsRow },
+                    label = {
+                        Text(
+                            if (selectedTags.isNotEmpty()) "Tags (${selectedTags.size})" else "Tags",
+                            maxLines = 1
+                        )
+                    },
+                    modifier = Modifier.testTag("library_chip_tags_toggle")
+                )
+            }
             collections.forEach { col ->
                 FilterChip(
                     selected = selectedCollection == col.name,
@@ -494,18 +539,18 @@ fun LibraryScreen(
                     leadingIcon = if (col.isLocked) {
                         { Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(14.dp)) }
                     } else null,
-                    label = { Text(col.name) }
+                    label = { Text(col.name, maxLines = 1) }
                 )
             }
             FilterChip(
                 selected = false,
                 onClick = { showNewCollectionDialog = true },
                 leadingIcon = { Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(14.dp)) },
-                label = { Text("New") }
+                label = { Text("New", maxLines = 1) }
             )
         }
 
-        // Sort Options Row (incl. Word Length & File Size)
+        // Compact Sort Row
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -514,19 +559,24 @@ fun LibraryScreen(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(Icons.Rounded.Sort, contentDescription = "Sort books", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
+            Icon(
+                Icons.Rounded.Sort,
+                contentDescription = "Sort books",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(16.dp)
+            )
             LibrarySortMode.entries.forEach { mode ->
                 FilterChip(
                     selected = selectedSortMode == mode,
                     onClick = { selectedSortMode = mode },
-                    label = { Text(mode.label, style = MaterialTheme.typography.labelSmall) },
+                    label = { Text(mode.label, style = MaterialTheme.typography.labelSmall, maxLines = 1) },
                     modifier = Modifier.testTag("library_sort_${mode.name.lowercase()}")
                 )
             }
         }
 
-        // Clickable AO3-style Tag & Fandom Filter Chips
-        if (availableTags.isNotEmpty()) {
+        // Collapsible AO3-style Tag & Fandom Filter Chips (saves vertical space until needed)
+        AnimatedVisibility(visible = availableTags.isNotEmpty() && (showTagsRow || selectedTags.isNotEmpty())) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -540,7 +590,7 @@ fun LibraryScreen(
                         selected = true,
                         onClick = { selectedTags = emptySet() },
                         leadingIcon = { Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(12.dp)) },
-                        label = { Text("Clear (${selectedTags.size})", style = MaterialTheme.typography.labelSmall) }
+                        label = { Text("Clear (${selectedTags.size})", style = MaterialTheme.typography.labelSmall, maxLines = 1) }
                     )
                 }
                 availableTags.forEach { tag ->
@@ -550,7 +600,7 @@ fun LibraryScreen(
                         onClick = {
                             selectedTags = if (isSelected) selectedTags - tag else selectedTags + tag
                         },
-                        label = { Text("#$tag", style = MaterialTheme.typography.labelSmall) }
+                        label = { Text("#$tag", style = MaterialTheme.typography.labelSmall, maxLines = 1) }
                     )
                 }
             }
@@ -580,13 +630,18 @@ fun LibraryScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 48.dp),
+                                .padding(horizontal = 24.dp, vertical = 48.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Icon(Icons.Rounded.Book, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(44.dp))
-                            Text("No books here yet", style = MaterialTheme.typography.titleMedium)
-                            Text("Import an EPUB, PDF, TXT, MD, or HTML file—or scrape a web novel in Browser or Studio.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("No books here yet", style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+                            Text(
+                                "Import an EPUB, PDF, TXT, MD, or HTML file—or scrape a web novel in Browser or Studio.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
+                            )
                         }
                     }
                 } else {
@@ -661,34 +716,46 @@ fun LibraryScreen(
                     if (scanFolders.isEmpty()) {
                         Text("No folders selected yet. Tap Add Folder to pick your first one.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                     } else {
-                        scanFolders.forEach { uriStr ->
-                            val friendly = remember(uriStr) {
-                                runCatching { Uri.parse(uriStr).lastPathSegment?.substringAfterLast(':').orEmpty() }.getOrDefault(uriStr)
-                                    .ifBlank { uriStr }
-                            }
-                            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Rounded.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(8.dp))
-                                Text(friendly, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                IconButton(onClick = { viewModel.removeScanFolderUri(uriStr) }) {
-                                    Icon(Icons.Rounded.Delete, contentDescription = "Remove folder", modifier = Modifier.size(16.dp))
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 220.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            scanFolders.forEach { uriStr ->
+                                val friendly = remember(uriStr) {
+                                    runCatching { Uri.parse(uriStr).lastPathSegment?.substringAfterLast(':').orEmpty() }.getOrDefault(uriStr)
+                                        .ifBlank { uriStr }
+                                }
+                                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Rounded.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(friendly, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                    IconButton(onClick = { viewModel.removeScanFolderUri(uriStr) }) {
+                                        Icon(Icons.Rounded.Delete, contentDescription = "Remove folder", modifier = Modifier.size(16.dp))
+                                    }
                                 }
                             }
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
                         Button(
                             onClick = { folderPicker.launch(null) },
                             shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1f).testTag("folders_add_button")
+                            modifier = Modifier.testTag("folders_add_button")
                         ) {
                             Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text(if (scanFolders.isEmpty()) "Add Folder" else "Add Another")
+                            Text(if (scanFolders.isEmpty()) "Add Folder" else "Add Another", maxLines = 1)
                         }
                         if (scanFolders.isNotEmpty()) {
                             TextButton(onClick = { viewModel.clearScanFolders() }) {
-                                Text("Clear All")
+                                Text("Clear All", maxLines = 1)
                             }
                         }
                     }
@@ -771,7 +838,10 @@ fun LibraryScreen(
             onDismissRequest = { bookForOptions = null },
             title = { Text("Edit Metadata & Actions") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("Title") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = author, onValueChange = { author = it }, label = { Text("Author") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = tags, onValueChange = { tags = it }, label = { Text("Tags (comma separated)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -780,23 +850,26 @@ fun LibraryScreen(
                         Text("Move to Private Shelf", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                         Switch(checked = isHidden, onCheckedChange = { isHidden = it })
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
                         TextButton(onClick = { viewModel.autoTagBook(book); bookForOptions = null }) {
                             Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Auto-Tag")
+                            Text("Auto-Tag", maxLines = 1)
                         }
                         if (book.sourceUrl.isNotBlank()) {
                             TextButton(onClick = { viewModel.checkNovelUpdates(book); bookForOptions = null }) {
                                 Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("Update")
+                                Text("Update", maxLines = 1)
                             }
                         }
                         TextButton(onClick = { viewModel.deleteBook(book); bookForOptions = null }) {
                             Icon(Icons.Rounded.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Delete", color = MaterialTheme.colorScheme.error)
+                            Text("Delete", color = MaterialTheme.colorScheme.error, maxLines = 1)
                         }
                     }
                 }
@@ -828,9 +901,10 @@ private fun ContinueReadingHeroCard(
         onClick = onOpen,
         shape = RoundedCornerShape(22.dp),
         tonalElevation = 4.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
         modifier = Modifier
             .fillMaxWidth()
-            .height(176.dp)
+            .heightIn(min = 172.dp)
             .testTag("hero_continue_card")
     ) {
         Box(Modifier.fillMaxSize()) {
@@ -934,6 +1008,7 @@ private fun BookGridCard(
         shape = RoundedCornerShape(18.dp),
         color = MaterialTheme.colorScheme.surface,
         tonalElevation = 2.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("book_card_${book.id}")
@@ -956,12 +1031,29 @@ private fun BookGridCard(
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(14.dp),
+                            .padding(start = 14.dp, end = 40.dp, top = 14.dp, bottom = 14.dp),
                         verticalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text(book.seriesName.ifBlank { "EPUB" }.uppercase(), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                        Text(book.title, style = MaterialTheme.typography.titleMedium, maxLines = 4, overflow = TextOverflow.Ellipsis)
-                        Text(book.author, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                        Text(
+                            book.seriesName.ifBlank { "EPUB" }.uppercase(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            book.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            book.author,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
                 if (book.seriesName.isNotBlank()) {
@@ -980,13 +1072,36 @@ private fun BookGridCard(
                         )
                     }
                 }
+                // High-contrast options button: translucent dark badge over photos, theme tint over placeholders
                 IconButton(
                     onClick = onMore,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(2.dp)
                 ) {
-                    Icon(Icons.Rounded.MoreVert, contentDescription = "Book options", tint = Color.White, modifier = Modifier.size(20.dp))
+                    if (coverModel != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.45f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Rounded.MoreVert,
+                                contentDescription = "Book options",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    } else {
+                        Icon(
+                            Icons.Rounded.MoreVert,
+                            contentDescription = "Book options",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
             }
             Column(

@@ -15,12 +15,15 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -28,6 +31,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -75,6 +79,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -103,7 +108,7 @@ import com.example.engine.WebNovelScraper
 import com.example.ui.LuminaViewModel
 import java.io.ByteArrayInputStream
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun BrowserScreen(
@@ -182,10 +187,11 @@ fun BrowserScreen(
             Surface(
                 shape = CircleShape,
                 color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
                 modifier = Modifier.weight(1f)
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier.padding(start = 14.dp, end = if (currentUrl.isNotBlank()) 4.dp else 14.dp, top = 4.dp, bottom = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     BasicTextField(
@@ -196,10 +202,18 @@ fun BrowserScreen(
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                         keyboardActions = KeyboardActions(onGo = { navigateTo(urlInput) }),
                         decorationBox = { inner ->
-                            if (urlInput.isEmpty()) {
-                                Text("Paste novel intro or TOC URL…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Box(modifier = Modifier.padding(vertical = 8.dp)) {
+                                if (urlInput.isEmpty()) {
+                                    Text(
+                                        "Paste novel intro or TOC URL…",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                inner()
                             }
-                            inner()
                         },
                         modifier = Modifier
                             .weight(1f)
@@ -208,10 +222,11 @@ fun BrowserScreen(
                     if (currentUrl.isNotBlank()) {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Reload",
+                            contentDescription = "Reload page",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier
-                                .size(18.dp)
+                                .minimumInteractiveComponentSize()
+                                .size(20.dp)
                                 .clickable { webViewRef?.reload() }
                         )
                     }
@@ -269,9 +284,9 @@ fun BrowserScreen(
             }
 
             LazyVerticalGrid(
-                columns = GridCells.Fixed(2),
+                columns = GridCells.Adaptive(minSize = 158.dp),
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -279,9 +294,16 @@ fun BrowserScreen(
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Text("Novel Browser", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))
+                            Text(
+                                "Novel Browser",
+                                style = MaterialTheme.typography.headlineLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
                             Surface(
                                 onClick = { showAddSiteDialog = true },
                                 shape = CircleShape,
@@ -289,12 +311,12 @@ fun BrowserScreen(
                                 modifier = Modifier.testTag("browser_add_site_button")
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     Icon(Icons.Rounded.Add, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(16.dp))
-                                    Text("Add Site", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.SemiBold)
+                                    Text("Add Site", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                                 }
                             }
                         }
@@ -321,6 +343,7 @@ fun BrowserScreen(
                             shape = RoundedCornerShape(16.dp),
                             color = MaterialTheme.colorScheme.surface,
                             tonalElevation = 2.dp,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
                             modifier = Modifier.testTag("browser_pinned_site_${bm.id}")
                         ) {
                             Row(
@@ -383,6 +406,7 @@ fun BrowserScreen(
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Row(
@@ -440,6 +464,11 @@ fun BrowserScreen(
                         shape = RoundedCornerShape(14.dp),
                         color = MaterialTheme.colorScheme.surface,
                         tonalElevation = 1.dp,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isPinned) MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+                        ),
                         modifier = Modifier.testTag("browser_quick_site_${site.domain}")
                     ) {
                         Row(
@@ -650,49 +679,56 @@ fun BrowserScreen(
                                 color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
                                 shadowElevation = 8.dp,
                                 tonalElevation = 4.dp,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("browser_auto_detect_banner")
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                Column(
+                                    modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Icon(
-                                        Icons.Rounded.AutoAwesome,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = if (s.totalChapters > 0) "${s.totalChapters} chapters detected" else "Table of Contents found",
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.AutoAwesome,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(22.dp)
                                         )
-                                        Text(
-                                            text = "${s.totalSkipped} non-chapters filtered · tap to build EPUB",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = if (s.totalChapters > 0) "${s.totalChapters} chapters detected" else "Table of Contents found",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "${s.totalSkipped} non-chapters filtered · ready for EPUB",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        IconButton(onClick = { bannerDismissedForUrl = s.pageUrl }) {
+                                            Icon(Icons.Rounded.Close, contentDescription = "Dismiss banner", modifier = Modifier.size(18.dp))
+                                        }
                                     }
                                     Button(
                                         onClick = { showAutoScrapeSheet = true },
                                         shape = RoundedCornerShape(12.dp),
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                                        modifier = Modifier.testTag("browser_open_autoscrape_button")
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(end = 8.dp)
+                                            .testTag("browser_open_autoscrape_button")
                                     ) {
-                                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Build EPUB", maxLines = 1)
-                                    }
-                                    IconButton(onClick = { bannerDismissedForUrl = s.pageUrl }) {
-                                        Icon(Icons.Rounded.Close, contentDescription = "Dismiss banner", modifier = Modifier.size(18.dp))
+                                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Review & Build EPUB", maxLines = 1)
                                     }
                                 }
                             }
@@ -832,6 +868,7 @@ fun BrowserScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -839,12 +876,16 @@ fun BrowserScreen(
                 if (matchedProfile != null) {
                     Text("Matched profile: ${matchedProfile.displayName} (${matchedProfile.bodySelector})", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                     TextButton(onClick = {
                         currentUrl = ""; urlInput = ""; scanResult = null; showMenuSheet = false
                     }) {
                         Icon(Icons.Rounded.Home, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp)); Text("Home")
+                        Spacer(Modifier.width(4.dp)); Text("Home", maxLines = 1)
                     }
                     TextButton(onClick = {
                         if (currentUrl.isNotBlank()) viewModel.saveBookmark(pageTitle.ifBlank { currentUrl }, currentUrl, false)
@@ -852,7 +893,7 @@ fun BrowserScreen(
                         showMenuSheet = false
                     }) {
                         Icon(Icons.Rounded.BookmarkBorder, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp)); Text("Bookmark")
+                        Spacer(Modifier.width(4.dp)); Text("Bookmark", maxLines = 1)
                     }
                     TextButton(onClick = {
                         webViewRef?.evaluateJavascript(WebNovelScraper.USERSCRIPT_VISUAL_PICKER, null)
@@ -860,14 +901,14 @@ fun BrowserScreen(
                         showMenuSheet = false
                     }) {
                         Icon(Icons.Rounded.Colorize, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp)); Text("Picker")
+                        Spacer(Modifier.width(4.dp)); Text("Picker", maxLines = 1)
                     }
                     TextButton(onClick = {
                         translationBanner = "Auto-translate (${settings.targetTranslationLang}): powered by your configured API key in Studio → Settings & Stats."
                         showMenuSheet = false
                     }) {
                         Icon(Icons.Rounded.Translate, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp)); Text("Translate")
+                        Spacer(Modifier.width(4.dp)); Text("Translate", maxLines = 1)
                     }
                 }
                 if (currentUrl.isNotBlank()) {

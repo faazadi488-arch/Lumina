@@ -36,12 +36,14 @@ import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -301,27 +303,36 @@ private fun LuminaApp(
             snackbarHost = { SnackbarHost(snackbarHostState) },
             bottomBar = {
                 if (showNavigation && !useRail) {
-                    NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
-                        topDestinations.forEach { dest ->
-                            val selected = currentRoute == dest.route
-                            NavigationBarItem(
-                                selected = selected,
-                                onClick = {
-                                    navController.navigate(dest.route) {
-                                        popUpTo("library") { saveState = true }
-                                        launchSingleTop = true
-                                        restoreState = true
-                                    }
-                                },
-                                icon = {
-                                    Icon(
-                                        imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                                        contentDescription = dest.label
-                                    )
-                                },
-                                label = { Text(dest.label) },
-                                modifier = Modifier.testTag("nav_${dest.route}")
-                            )
+                    Column {
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
+                            thickness = 1.dp
+                        )
+                        NavigationBar(
+                            containerColor = MaterialTheme.colorScheme.surface,
+                            tonalElevation = 0.dp
+                        ) {
+                            topDestinations.forEach { dest ->
+                                val selected = currentRoute == dest.route
+                                NavigationBarItem(
+                                    selected = selected,
+                                    onClick = {
+                                        navController.navigate(dest.route) {
+                                            popUpTo("library") { saveState = true }
+                                            launchSingleTop = true
+                                            restoreState = true
+                                        }
+                                    },
+                                    icon = {
+                                        Icon(
+                                            imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                                            contentDescription = dest.label
+                                        )
+                                    },
+                                    label = { Text(dest.label, maxLines = 1) },
+                                    modifier = Modifier.testTag("nav_${dest.route}")
+                                )
+                            }
                         }
                     }
                 }
@@ -457,30 +468,34 @@ private fun LuminaApp(
             onDismissRequest = { showStoragePermissionDialog = false },
             title = { Text("Scan Device for Books") },
             text = {
-                Text(
-                    "Allow Lumina to find all EPUB and PDF files on your device and automatically analyze & tag them in the background—or pick specific book folders for faster scanning.",
-                    style = MaterialTheme.typography.bodyMedium
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        "Allow Lumina to find all EPUB and PDF files on your device and tag them in the background—or pick specific book folders for faster scanning.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Button(
+                        onClick = {
+                            showStoragePermissionDialog = false
+                            waitingForAllFilesGrant = true
+                            runCatching {
+                                context.startActivity(DeviceLibraryScanner.buildAllFilesAccessIntent(context))
+                            }.onFailure {
+                                viewModel.showToast("Could not open storage permission settings")
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Allow Storage Access", maxLines = 1) }
+                    OutlinedButton(
+                        onClick = {
+                            showStoragePermissionDialog = false
+                            startupFolderPicker.launch(null)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Pick Specific Folders", maxLines = 1) }
+                }
             },
             confirmButton = {
-                Button(onClick = {
-                    showStoragePermissionDialog = false
-                    waitingForAllFilesGrant = true
-                    runCatching {
-                        context.startActivity(DeviceLibraryScanner.buildAllFilesAccessIntent(context))
-                    }.onFailure {
-                        viewModel.showToast("Could not open storage permission settings")
-                    }
-                }) { Text("Allow Storage") }
-            },
-            dismissButton = {
-                Row {
-                    TextButton(onClick = {
-                        showStoragePermissionDialog = false
-                        startupFolderPicker.launch(null)
-                    }) { Text("Pick Folders") }
-                    TextButton(onClick = { showStoragePermissionDialog = false }) { Text("Not Now") }
-                }
+                TextButton(onClick = { showStoragePermissionDialog = false }) { Text("Not Now") }
             }
         )
     }
